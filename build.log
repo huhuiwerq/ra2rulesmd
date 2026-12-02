@@ -1,9 +1,10 @@
 usage: cl [ option... ] filename... [ /link linkoption... ]
 Microsoft (R) C/C++ Optimizing Compiler Version 19.52.37029 for x86
 ===== cl 命令行 =====
-/nologo /LD /O2 /MT /std:c++17 /EHsc /utf-8 /bigobj /D_CRT_SECURE_NO_WARNINGS /I YRpp GrizzlyCrateBot.cpp /Fe:GrizzlyCrateBot.dll /link /MACHINE:X86
+/nologo /LD /O2 /MT /std:c++20 /permissive- /EHsc /utf-8 /bigobj /D_CRT_SECURE_NO_WARNINGS /I YRpp GrizzlyCrateBot.cpp /Fe:GrizzlyCrateBot.dll /link /MACHINE:X86
 ===== cl 输出 =====
 GrizzlyCrateBot.cpp
+YRpp\Memory.h(198): error C3520: 'TArgs': parameter pack must be expanded in this context
 YRpp\YRMath.h(55): error C2988: unrecognizable template declaration/definition
 YRpp\YRMath.h(55): error C2059: syntax error: '<parameter-list>'
 YRpp\YRMath.h(55): error C2143: syntax error: missing ')' before '&&'
@@ -16,108 +17,5 @@ YRpp\YRMath.h(64): error C2143: syntax error: missing ')' before '&&'
 YRpp\YRMath.h(64): error C2143: syntax error: missing ';' before '&&'
 YRpp\YRMath.h(64): error C2059: syntax error: ')'
 YRpp\YRMath.h(65): error C2447: '{': missing function header (old-style formal list?)
-C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\bit(11): warning STL4038: The contents of <bit> are available only with C++20 or later.
-YRpp\Timer.h(3): error C2061: syntax error: identifier 'TimerType'
-YRpp\Timer.h(3): error C2039: 'convertible_to': is not a member of 'std'
-C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\new.h(24): note: see declaration of 'std'
-YRpp\Timer.h(4): error C2143: syntax error: missing ';' before '{'
-YRpp\Timer.h(4): error C2447: '{': missing function header (old-style formal list?)
-YRpp\Timer.h(16): error C2061: syntax error: identifier 'TimerType'
-YRpp\Timer.h(17): error C2913: explicit specialization; 'TimerStruct' is not a specialization of a class template
-YRpp\Timer.h(114): error C2955: 'TimerStruct': use of class template requires template argument list
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Timer.h(120): error C2059: syntax error: 'this'
-YRpp\Timer.h(120): error C2238: unexpected token(s) preceding ';'
-YRpp\Timer.h(120): error C2059: syntax error: 'this'
-YRpp\Timer.h(120): error C2238: unexpected token(s) preceding ';'
-YRpp\Timer.h(122): error C2628: 'RateTimer' followed by 'void' is illegal (did you forget a ';'?)
-YRpp\Timer.h(122): error C7754: 'RateTimer' a type cannot be defined as a return or parameter type
-YRpp\Timer.h(124): error C2355: 'this': can only be referenced inside non-static member functions or non-static data member initializers
-YRpp\Timer.h(125): error C2355: 'this': can only be referenced inside non-static member functions or non-static data member initializers
-YRpp\Timer.h(125): error C2039: 'Start': is not a member of 'TimerStruct'
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Timer.h(127): error C2059: syntax error: '}'
-YRpp\Timer.h(127): error C2143: syntax error: missing ';' before '}'
-YRpp\Facing.h(137): error C2955: 'TimerStruct': use of class template requires template argument list
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(11): error C2512: 'TimerStruct': no appropriate default constructor available
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(14): error C2512: 'TimerStruct': no appropriate default constructor available
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(19): error C2512: 'TimerStruct': no appropriate default constructor available
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(24): error C2512: 'TimerStruct': no appropriate default constructor available
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(41): error C2582: 'operator =' function is unavailable in 'TimerStruct'
-YRpp\Facing.h(57): error C2027: use of undefined type 'TimerStruct'
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(70): error C2027: use of undefined type 'TimerStruct'
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(87): error C2027: use of undefined type 'TimerStruct'
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\Facing.h(87): error C2737: 'steps_left': const object must be initialized
-YRpp\Facing.h(96): error C2027: use of undefined type 'TimerStruct'
-YRpp\Timer.h(17): note: see declaration of 'TimerStruct'
-YRpp\AbstractClass.h(171): error C2061: syntax error: identifier 'HasAbsVTable'
-YRpp\AbstractClass.h(171): error C2143: syntax error: missing ';' before '{'
-YRpp\AbstractClass.h(171): error C2447: '{': missing function header (old-style formal list?)
-YRpp\YRDDraw.h(54): error C2143: syntax error: missing ';' before 'identifier'
-YRpp\YRDDraw.h(10): warning C4091: 'typedef ': ignored on left of '_DDPIXELFORMAT' when no variable is declared
-YRpp\YRDDraw.h(62): error C2143: syntax error: missing ';' before 'identifier'
-YRpp\YRDDraw.h(57): warning C4091: 'typedef ': ignored on left of '_DDSCAPS2' when no variable is declared
-YRpp\YRDDraw.h(68): error C2143: syntax error: missing ';' before 'identifier'
-YRpp\YRDDraw.h(65): warning C4091: 'typedef ': ignored on left of '_DDCOLORKEY' when no variable is declared
-YRpp\YRDDraw.h(102): error C2143: syntax error: missing ';' before 'identifier'
-YRpp\YRDDraw.h(71): warning C4091: 'typedef ': ignored on left of '_DDSURFACEDESC2' when no variable is declared
-YRpp\Surface.h(163): error C2955: 'Surface': use of class template requires template argument list
-YRpp\Surface.h(12): note: see declaration of 'Surface'
-YRpp\Surface.h(163): error C2955: 'ConvertClass': use of class template requires template argument list
-YRpp\Surface.h(9): note: see declaration of 'ConvertClass'
-YRpp\Surface.h(163): error C2955: 'SHPStruct': use of class template requires template argument list
-YRpp\Surface.h(10): note: see declaration of 'SHPStruct'
-YRpp\Surface.h(169): error C2955: 'SHPStruct': use of class template requires template argument list
-YRpp\Surface.h(10): note: see declaration of 'SHPStruct'
-YRpp\Surface.h(174): error C2955: 'Surface': use of class template requires template argument list
-YRpp\Surface.h(12): note: see declaration of 'Surface'
-YRpp\Surface.h(181): error C2955: 'Surface': use of class template requires template argument list
-YRpp\Surface.h(12): note: see declaration of 'Surface'
-YRpp\Surface.h(182): error C2955: 'ColorScheme': use of class template requires template argument list
-YRpp\Surface.h(180): note: see declaration of 'ColorScheme'
-YRpp\Surface.h(182): error C2955: 'ColorScheme': use of class template requires template argument list
-YRpp\Surface.h(180): note: see declaration of 'ColorScheme'
-YRpp\FileFormats/SHP.h(112): error C2039: 'AsReference': is not a member of 'SHPStruct'
-YRpp\FileFormats/SHP.h(15): note: see declaration of 'SHPStruct'
-YRpp\FileFormats/SHP.h(112): error C2955: 'SHPReference': use of class template requires template argument list
-YRpp\FileFormats/SHP.h(76): note: see declaration of 'SHPReference'
-YRpp\FileFormats/SHP.h(113): error C3861: 'IsReference': identifier not found
-YRpp\FileFormats/SHP.h(113): error C2355: 'this': can only be referenced inside non-static member functions or non-static data member initializers
-YRpp\FileFormats/SHP.h(116): error C2039: 'AsReference': is not a member of 'SHPStruct'
-YRpp\FileFormats/SHP.h(15): note: see declaration of 'SHPStruct'
-YRpp\FileFormats/SHP.h(116): error C2270: 'AsReference': modifiers not allowed on nonmember functions
-YRpp\FileFormats/SHP.h(116): error C2955: 'SHPReference': use of class template requires template argument list
-YRpp\FileFormats/SHP.h(76): note: see declaration of 'SHPReference'
-YRpp\FileFormats/SHP.h(117): error C3861: 'IsReference': identifier not found
-YRpp\FileFormats/SHP.h(117): error C2355: 'this': can only be referenced inside non-static member functions or non-static data member initializers
-YRpp\FileFormats/SHP.h(120): error C2039: 'AsFile': is not a member of 'SHPStruct'
-YRpp\FileFormats/SHP.h(15): note: see declaration of 'SHPStruct'
-YRpp\FileFormats/SHP.h(120): error C2955: 'SHPFile': use of class template requires template argument list
-YRpp\FileFormats/SHP.h(103): note: see declaration of 'SHPFile'
-YRpp\FileFormats/SHP.h(121): error C3861: 'IsReference': identifier not found
-YRpp\FileFormats/SHP.h(121): error C2355: 'this': can only be referenced inside non-static member functions or non-static data member initializers
-YRpp\FileFormats/SHP.h(124): error C2039: 'AsFile': is not a member of 'SHPStruct'
-YRpp\FileFormats/SHP.h(15): note: see declaration of 'SHPStruct'
-YRpp\FileFormats/SHP.h(124): error C2270: 'AsFile': modifiers not allowed on nonmember functions
-YRpp\FileFormats/SHP.h(124): error C2955: 'SHPFile': use of class template requires template argument list
-YRpp\FileFormats/SHP.h(103): note: see declaration of 'SHPFile'
-YRpp\FileFormats/SHP.h(125): error C3861: 'IsReference': identifier not found
-YRpp\FileFormats/SHP.h(125): error C2355: 'this': can only be referenced inside non-static member functions or non-static data member initializers
-YRpp\ConvertClass.h(17): error C2989: 'ColorStruct': class template has already been declared as a non-class template
-YRpp\BasicStructures.h(8): note: see declaration of 'ColorStruct'
-YRpp\CCFileClass.h(15): error C2065: 'FileAccessMode': undeclared identifier
-YRpp\CCFileClass.h(15): error C2923: 'EnumFlagHelper': 'FileAccessMode' is not a valid template type argument for parameter 'T'
-YRpp\CCFileClass.h(15): note: see declaration of 'FileAccessMode'
-YRpp\CCFileClass.h(15): error C2955: 'EnumFlagHelper': use of class template requires template argument list
-YRpp\Helpers/EnumFlags.h(6): note: see declaration of 'EnumFlagHelper'
-YRpp\CCFileClass.h(15): fatal error C1003: error count exceeds 100; stopping compilation
 ===== exit_code=2 =====
 DLL 未产出
