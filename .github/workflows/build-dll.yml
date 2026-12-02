@@ -7,14 +7,18 @@ on:
       - 'GrizzlyCrateBot.cpp'
       - '.github/workflows/build-dll.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
+
     steps:
       - name: 取仓库
         uses: actions/checkout@v4
 
-      - name: 取 YRpp（自带 Syringe.h）
+      - name: 取 YRpp（自带 Syringe.h，无需额外下载）
         shell: pwsh
         run: |
           git clone --depth 1 https://github.com/ra2diy/YRpp.git YRpp
@@ -27,16 +31,44 @@ jobs:
           arch: x86
 
       - name: 编译 32 位 DLL
+        id: build
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $args = @(
+            '/nologo','/LD','/O2','/MT','/std:c++17','/EHsc','/utf-8','/bigobj',
+            '/D_CRT_SECURE_NO_WARNINGS','/I','YRpp',
+            'GrizzlyCrateBot.cpp','/Fe:GrizzlyCrateBot.dll',
+            '/link','/MACHINE:X86'
+          )
+          Write-Host "cl 版本："
+          cl 2>&1 | Select-Object -First 2 | Tee-Object -FilePath build.log
+          "===== cl 命令行 =====" | Out-File -Append build.log -Encoding utf8
+          ($args -join ' ') | Out-File -Append build.log -Encoding utf8
+          "===== cl 输出 =====" | Out-File -Append build.log -Encoding utf8
+          $out = & cl @args 2>&1
+          $code = $LASTEXITCODE
+          $out | Tee-Object -FilePath build.log -Append
+          "===== exit_code=$code =====" | Out-File -Append build.log -Encoding utf8
+          if (-not (Test-Path GrizzlyCrateBot.dll)) {
+            "DLL 未产出" | Out-File -Append build.log -Encoding utf8
+            exit 1
+          }
+          if ($code -ne 0) { exit $code }
+
+      - name: 回写编译日志（成功/失败都执行）
+        if: always()
         shell: pwsh
         run: |
-          cl /nologo /LD /O2 /MT /std:c++17 /EHsc /utf-8 /bigobj `
-             /D_CRT_SECURE_NO_WARNINGS /I YRpp `
-             GrizzlyCrateBot.cpp /Fe:GrizzlyCrateBot.dll `
-             /link /MACHINE:X86
-          if ($LASTEXITCODE -ne 0) { throw "cl 编译失败" }
-          if (-not (Test-Path "GrizzlyCrateBot.dll")) { throw "没有产出 DLL" }
+          if (-not (Test-Path build.log)) { "no build.log" | Out-File build.log -Encoding utf8 }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build.log
+          git commit -m "ci: build log" 2>$null
+          if ($LASTEXITCODE -eq 0) { git push } else { Write-Host "无变化，跳过提交" }
 
-      - name: 上传产物
+      - name: 上传产物（有 DLL 才有效）
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: GrizzlyCrateBot-dll
@@ -44,5 +76,10 @@ jobs:
             GrizzlyCrateBot.dll
             GrizzlyCrateBot.ini
             GrizzlyCrateBot.dll.inj
-          if-no-files-found: error
-        
+            build.log
+          if-no-files-found: ignore
+
+      - name: 编译失败则标记失败
+        if: steps.build.outcome == 'failure'
+        shell: pwsh
+        run: throw "编译失败，详见 build.log / Artifacts"
