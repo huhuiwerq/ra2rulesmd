@@ -1,0 +1,48 @@
+name: Build GrizzlyCrateBot DLL
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'GrizzlyCrateBot.cpp'
+      - '.github/workflows/build-dll.yml'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: 取仓库
+        uses: actions/checkout@v4
+
+      - name: 取 YRpp（自带 Syringe.h）
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/ra2diy/YRpp.git YRpp
+          if (-not (Test-Path "YRpp\YRPP.h")) { throw "YRpp 拉取失败" }
+          if (-not (Test-Path "YRpp\Syringe.h")) { throw "Syringe.h 缺失" }
+
+      - name: 配置 MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: 编译 32 位 DLL
+        shell: pwsh
+        run: |
+          cl /nologo /LD /O2 /MT /std:c++17 /EHsc /utf-8 /bigobj `
+             /D_CRT_SECURE_NO_WARNINGS /I YRpp `
+             GrizzlyCrateBot.cpp /Fe:GrizzlyCrateBot.dll `
+             /link /MACHINE:X86
+          if ($LASTEXITCODE -ne 0) { throw "cl 编译失败" }
+          if (-not (Test-Path "GrizzlyCrateBot.dll")) { throw "没有产出 DLL" }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrizzlyCrateBot-dll
+          path: |
+            GrizzlyCrateBot.dll
+            GrizzlyCrateBot.ini
+            GrizzlyCrateBot.dll.inj
+          if-no-files-found: error
+        
