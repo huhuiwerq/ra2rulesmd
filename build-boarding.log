@@ -1,0 +1,9 @@
+usage: cl [ option... ] filename... [ /link linkoption... ]
+Microsoft (R) C/C++ Optimizing Compiler Version 19.52.37029 for x86
+===== cl 命令行 =====
+/nologo /LD /O2 /MT /std:c++20 /EHsc /utf-8 /bigobj /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I YRpp BoardingDistance.cpp /Fe:BoardingDistance.dll /link /MACHINE:X86
+===== cl 输出 =====
+BoardingDistance.cpp
+c1xx: fatal error C1083: Cannot open source file: 'BoardingDistance.cpp': No such file or directory
+===== exit_code=2 =====
+DLL 未产出
