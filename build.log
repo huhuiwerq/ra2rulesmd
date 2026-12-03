@@ -1,7 +1,7 @@
 usage: cl [ option... ] filename... [ /link linkoption... ]
 Microsoft (R) C/C++ Optimizing Compiler Version 19.52.37029 for x86
 ===== cl 命令行 =====
-/nologo /LD /O2 /MT /std:c++20 /permissive- /EHsc /utf-8 /bigobj /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I YRpp GrizzlyCrateBot.cpp /Fe:GrizzlyCrateBot.dll /link /MACHINE:X86
+/nologo /LD /O2 /MT /std:c++20 /EHsc /utf-8 /bigobj /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I YRpp GrizzlyCrateBot.cpp /Fe:GrizzlyCrateBot.dll /link /MACHINE:X86
 ===== cl 输出 =====
 GrizzlyCrateBot.cpp
 YRpp\Memory.h(198): error C3520: 'TArgs': parameter pack must be expanded in this context
