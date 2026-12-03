@@ -39,7 +39,7 @@ jobs:
         run: |
           $args = @(
             '/nologo','/LD','/O2','/MT','/std:c++20','/permissive-','/EHsc','/utf-8','/bigobj',
-            '/D_CRT_SECURE_NO_WARNINGS','/I','YRpp',
+            '/DNOMINMAX','/D_CRT_SECURE_NO_WARNINGS','/I','YRpp',
             'GrizzlyCrateBot.cpp','/Fe:GrizzlyCrateBot.dll',
             '/link','/MACHINE:X86'
           )
