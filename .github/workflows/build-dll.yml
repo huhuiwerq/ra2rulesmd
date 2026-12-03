@@ -1,44 +1,52 @@
 name: Build GrizzlyCrateBot DLL
- 
-# 手动点一次即可；改代码或改本文件也会自动重编
+
 on:
   workflow_dispatch:
   push:
     paths:
       - 'GrizzlyCrateBot.cpp'
       - '.github/workflows/build-dll.yml'
- 
-# 让失败时能把 build.log 推回仓库，便于外部读取
+
 permissions:
   contents: write
- 
+
 jobs:
   build:
     runs-on: windows-latest
- 
+
     steps:
       - name: 取仓库
         uses: actions/checkout@v4
- 
+
       - name: 取 YRpp（自带 Syringe.h，无需额外下载）
         shell: pwsh
         run: |
           git clone --depth 1 https://github.com/ra2diy/YRpp.git YRpp
           if (-not (Test-Path "YRpp\YRPP.h")) { throw "YRpp 拉取失败" }
           if (-not (Test-Path "YRpp\Syringe.h")) { throw "Syringe.h 缺失" }
- 
+
+      - name: 修补 YRpp 的 Memory.h（上游漏写包展开的 ...）
+        shell: pwsh
+        run: |
+          $p = 'YRpp\Memory.h'
+          $t = Get-Content $p -Raw
+          $new = $t -replace 'std::forward<TArgs>\(args\)\)', 'std::forward<TArgs>(args)...)'
+          if ($new -eq $t) { throw '补丁未命中：Memory.h 文本已变化，需重新核对' }
+          Set-Content -Path $p -Value $new -NoNewline
+          Write-Host 'Memory.h 已修补：DLLCreateArray 的 args 补上包展开 ...'
+
       - name: 配置 MSVC x86
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
- 
+
       - name: 编译 32 位 DLL
         id: build
         shell: pwsh
         continue-on-error: true
         run: |
           $args = @(
-          '/nologo','/LD','/O2','/MT','/std:c++20','/EHsc','/utf-8','/bigobj',
+            '/nologo','/LD','/O2','/MT','/std:c++20','/EHsc','/utf-8','/bigobj',
             '/DNOMINMAX','/D_CRT_SECURE_NO_WARNINGS','/I','YRpp',
             'GrizzlyCrateBot.cpp','/Fe:GrizzlyCrateBot.dll',
             '/link','/MACHINE:X86'
@@ -57,7 +65,7 @@ jobs:
             exit 1
           }
           if ($code -ne 0) { exit $code }
- 
+
       - name: 回写编译日志（成功/失败都执行）
         if: always()
         shell: pwsh
@@ -68,7 +76,7 @@ jobs:
           git add build.log
           git commit -m "ci: build log" 2>$null
           if ($LASTEXITCODE -eq 0) { git push } else { Write-Host "无变化，跳过提交" }
- 
+
       - name: 上传产物（有 DLL 才有效）
         if: always()
         uses: actions/upload-artifact@v4
@@ -80,7 +88,7 @@ jobs:
             GrizzlyCrateBot.dll.inj
             build.log
           if-no-files-found: ignore
- 
+
       - name: 编译失败则标记失败
         if: steps.build.outcome == 'failure'
         shell: pwsh
