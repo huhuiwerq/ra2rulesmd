@@ -1,34 +1,22 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v2)  ——  隔几格也能上车
+//  BoardingDistance.cpp  (v3, 诊断版)
 //  ---------------------------------------------------------------------------
-//  v1 的 hook 选错了地方，实测无效：日志里 snap 反复触发，人始终没进车。
-//  原因：原版"上车"不是在 FootClass::Mission_Enter 里判定的，而是在
-//        InfantryClass::ReceiveCommand 的右键分支里一次性判定并执行。
+//  v2 的现象：Syringe 日志里能看到 `Recognized DLL: "BoardingDistance.dll"`，
+//  但 BoardingDistance.log 从头到尾不存在。说明 hook 一次都没被调用。
 //
-//  v2 直接改这个判定本身（地址全部来自本机 gamemd.exe 反汇编）：
+//  可能只剩三种：
+//    A. DLL 根本没被 LoadLibrary（Syringe 只"识别"了文件名）
+//    B. DLL 加载了，但 .inj 里的 hook 条目被 Syringe 静默丢弃（hook 没写进去）
+//    C. hook 写进去了，但 0x51A3C6 在你玩的那条路径里没被调用
 //
-//    0x51A3A0  mov edx,[edi]            ; edi = 目标载具
-//    0x51A3A9  call [edx+0x1B8]         ; 载具 -> GetMapCoords(&cell)
-//    0x51A3BA  call [edx+0x1B8]         ; 步兵 -> GetMapCoords(&cell)
-//    0x51A3C0  mov cx,[eax]             ; 步兵格 X
-//    0x51A3C3  cmp cx,[ebx]             ; 与载具格 X 比较
-//    0x51A3C6  jne 0x51A4BF             ; ← v2 就 hook 这里（6 字节）
-//    0x51A3CC  mov dx,[eax+2]           ; 步兵格 Y
-//    0x51A3D0  cmp dx,[ebx+2]           ; 与载具格 Y 比较
-//    0x51A3D4  jne 0x51A4BF
-//    0x51A3DA  cmp edi,[esi+0x5A4]      ; 目标 == Destination
-//    0x51A3E6  push 0xF ; call [..+0x278]; QueryCanEnter
-//    0x51A3F3  cmp eax,1 ; jne 0x51A488  ; 被拒 -> 设 Enter 任务
-//    0x51A463  mov [esi+0x11C],edi      ; 乘客.Transporter = 载具
-//    0x51A46E  call [edx+0x394]         ; 载具.EnterTransport(乘客)
+//  v3 不猜，直接把这三种情况分开：
+//    · DllMain 一进来就用 CreateFile 写一行 `load:`          → 有它说明是 A 之外
+//    · 起一个线程，4 秒后读 0x51A3C6 的首字节并写 `probe:`    → E9 表示已挂，0F 表示没挂
+//    · 主 hook 每次命中都写 `hit:`（限流 200 条）              → 有它说明 C 之外
 //
-//  也就是说：原版要求"步兵与载具在同一格"才继续，否则转身去走路。
-//  v2 把这个"同格"放宽成"格数差 ≤ MaxCells"，其余流程（Destination 检查、
-//  QueryCanEnter、Transporter 赋值、EnterTransport）全部交回引擎，不碰。
+//  日志用 CreateFileA/WriteFile 直接写，不依赖 ini、不依赖 CRT 的 fopen。
 //
-//  MaxCells=0 时行为与原版完全一致（退化为"必须同格"）。
-//
-//  【状态】地址经反汇编确认；编译与实机效果待验证。
+//  功能逻辑与 v2 相同：0x51A3C6 的 jne 放宽为"格数差 ≤ MaxCells"。
 // ===========================================================================
 
 #ifndef NOMINMAX
@@ -39,62 +27,94 @@
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 #include <YRPP.h>
 #include <Syringe.h>
 
 // ---------------------------------------------------------------------------
-// 地址（均由本机 gamemd.exe 反汇编确认）
+// 地址（本机 gamemd.exe 反汇编确认）
 // ---------------------------------------------------------------------------
-static constexpr uintptr_t kResumeSameCell  = 0x0051A3DA; // 当作"同格"，继续 QueryCanEnter
-static constexpr uintptr_t kResumeGoMission = 0x0051A4BF; // 原版：不满足，设 Enter 任务走过去
+static constexpr uintptr_t kProbeAddr       = 0x0051A3C6; // jne rel32 起始，hook 后应为 E9
+static constexpr uintptr_t kResumeSameCell  = 0x0051A3DA; // 当作同格，继续 QueryCanEnter
+static constexpr uintptr_t kResumeGoMission = 0x0051A4BF; // 原版：去走路
 
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
 struct Config {
     bool  Enabled  = true;
-    int   MaxCells = 2;       // 允许上车的最大横/纵格数差；0 = 原版行为
+    int   MaxCells = 2;
     int   Verbose  = 1;
     char  IniPath[MAX_PATH] = {};
-    char  LogPath[MAX_PATH] = {};
 };
 static Config g_cfg;
 static bool   g_inited = false;
+static int    g_hitLines = 0;
 
-static void BuildPaths() {
-    char dll[MAX_PATH] = {};
-    GetModuleFileNameA(static_cast<HMODULE>(nullptr), dll, MAX_PATH);
-    char* slash = strrchr(dll, '\\');
+// ---------------------------------------------------------------------------
+// 裸写日志：不依赖 ini / CRT 文件流，DllMain 里也能用
+// ---------------------------------------------------------------------------
+static void RawLog(const char* text) {
+    char exe[MAX_PATH] = {};
+    char path[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, exe, MAX_PATH)) return;
+    char* slash = strrchr(exe, '\\');
     if (slash) *(slash + 1) = '\0';
-    snprintf(g_cfg.IniPath, MAX_PATH, "%sBoardingDistance.ini", dll);
-    snprintf(g_cfg.LogPath, MAX_PATH, "%sBoardingDistance.log", dll);
+    snprintf(path, MAX_PATH, "%sBoardingDistance.log", exe);
+
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME st; GetLocalTime(&st);
+    char line[512];
+    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\r\n",
+                     st.wHour, st.wMinute, st.wSecond, text);
+    DWORD written = 0;
+    if (n > 0) WriteFile(h, line, (DWORD)n, &written, nullptr);
+    CloseHandle(h);
 }
 
 static void Log(const char* fmt, ...) {
-    if (!g_cfg.Verbose || !g_cfg.LogPath[0]) return;
-    FILE* fp = fopen(g_cfg.LogPath, "a");
-    if (!fp) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    fprintf(fp, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
-    va_list ap; va_start(ap, fmt); vfprintf(fp, fmt, ap); va_end(ap);
-    fputc('\n', fp);
-    fclose(fp);
+    if (!g_cfg.Verbose) return;
+    char buf[400];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    RawLog(buf);
 }
 
 static void EnsureInit() {
     if (g_inited) return;
     g_inited = true;
-    BuildPaths();
+
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    char* slash = strrchr(exe, '\\');
+    if (slash) *(slash + 1) = '\0';
+    snprintf(g_cfg.IniPath, MAX_PATH, "%sBoardingDistance.ini", exe);
+
     const char* sec = "BoardingDistance";
     g_cfg.Enabled  = GetPrivateProfileIntA(sec, "Enabled", 1, g_cfg.IniPath) != 0;
     g_cfg.MaxCells = GetPrivateProfileIntA(sec, "MaxCells", 2, g_cfg.IniPath);
     g_cfg.Verbose  = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
-    Log("init v2: Enabled=%d MaxCells=%d ini=%s",
-        (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
+
+    Log("init v3: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
+}
+
+// ---------------------------------------------------------------------------
+// 诊断线程：4 秒后看 hook 有没有被写进来
+// ---------------------------------------------------------------------------
+static DWORD WINAPI DiagThread(LPVOID) {
+    Sleep(4000);
+    const BYTE b = *reinterpret_cast<const BYTE*>(kProbeAddr);
+    char buf[200];
+    const char* verdict =
+        (b == 0xE9) ? "已挂 (jmp)" :
+        (b == 0x0F) ? "未挂 (仍是 jne 0F 85)" : "未知字节";
+    snprintf(buf, sizeof(buf), "probe: byte@0051A3C6=0x%02X -> %s", b, verdict);
+    RawLog(buf);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -111,16 +131,22 @@ EXPORT_FUNC(BoardingDistance_OnCanEnter)
 
     int dx = pMy[0] - pTg[0]; if (dx < 0) dx = -dx;
     int dy = pMy[1] - pTg[1]; if (dy < 0) dy = -dy;
-
     const int lim = g_cfg.Enabled ? g_cfg.MaxCells : 0;
-    if (dx <= lim && dy <= lim) {
-        if (dx || dy) Log("enter: dx=%d dy=%d lim=%d -> 当作同格", dx, dy, lim);
-        return kResumeSameCell;
+    const bool ok = (dx <= lim && dy <= lim);
+
+    if (g_hitLines < 200) {
+        ++g_hitLines;
+        Log("hit: dx=%d dy=%d lim=%d -> %s", dx, dy, lim, ok ? "当作同格" : "去走路");
     }
-    return kResumeGoMission;
+    return ok ? kResumeSameCell : kResumeGoMission;
 }
 
 // ---------------------------------------------------------------------------
-BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID) {
-    return TRUE;   // 初始化推迟到第一次 hook 调用
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        RawLog("load: BoardingDistance v3 dll attached");
+        // 线程要等 loader lock 释放才会真正跑，Sleep 之后再探针
+        CreateThread(nullptr, 0, &DiagThread, nullptr, 0, nullptr);
+    }
+    return TRUE;
 }
