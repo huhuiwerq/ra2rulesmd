@@ -1,30 +1,33 @@
 name: Build BoardingDistance DLL
-
+ 
+# 源码在 ra2kuaisu/ 子目录，本文件内所有路径都已按此适配。
+# 放在仓库根 .github/workflows/ 下即可。
+ 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'BoardingDistance.cpp'
+      - 'ra2kuaisu/BoardingDistance.cpp'
       - '.github/workflows/build-boarding.yml'
-
+ 
 permissions:
   contents: write
-
+ 
 jobs:
   build:
     runs-on: windows-latest
-
+ 
     steps:
       - name: 取仓库
         uses: actions/checkout@v4
-
+ 
       - name: 取 YRpp（自带 Syringe.h）
         shell: pwsh
         run: |
           git clone --depth 1 https://github.com/ra2diy/YRpp.git YRpp
           if (-not (Test-Path "YRpp\YRPP.h")) { throw "YRpp 拉取失败" }
           if (-not (Test-Path "YRpp\Syringe.h")) { throw "Syringe.h 缺失" }
-
+ 
       - name: 修补 YRpp 的 Memory.h（上游漏写包展开的 ...）
         shell: pwsh
         run: |
@@ -34,29 +37,31 @@ jobs:
           if ($new -eq $t) { throw '补丁未命中：Memory.h 文本已变化，需重新核对' }
           Set-Content -Path $p -Value $new -NoNewline
           Write-Host 'Memory.h 已修补'
-
+ 
       - name: 配置 MSVC x86
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
-
+ 
       - name: 编译 32 位 DLL
         id: build
         shell: pwsh
         continue-on-error: true
         run: |
-          $args = @(
+          $src = 'ra2kuaisu/BoardingDistance.cpp'
+          if (-not (Test-Path $src)) { throw "找不到源文件 $src" }
+          $files = @(
             '/nologo','/LD','/O2','/MT','/std:c++20','/EHsc','/utf-8','/bigobj',
             '/DNOMINMAX','/D_CRT_SECURE_NO_WARNINGS','/I','YRpp',
-            'BoardingDistance.cpp','/Fe:BoardingDistance.dll',
+            $src,'/Fe:BoardingDistance.dll',
             '/link','/MACHINE:X86'
           )
           Write-Host "cl 版本："
           cl 2>&1 | Select-Object -First 2 | Tee-Object -FilePath build-boarding.log
           "===== cl 命令行 =====" | Out-File -Append build-boarding.log -Encoding utf8
-          ($args -join ' ') | Out-File -Append build-boarding.log -Encoding utf8
+          ($files -join ' ') | Out-File -Append build-boarding.log -Encoding utf8
           "===== cl 输出 =====" | Out-File -Append build-boarding.log -Encoding utf8
-          $out = & cl @args 2>&1
+          $out = & cl @files 2>&1
           $code = $LASTEXITCODE
           $out | Tee-Object -FilePath build-boarding.log -Append
           "===== exit_code=$code =====" | Out-File -Append build-boarding.log -Encoding utf8
@@ -65,9 +70,10 @@ jobs:
             exit 1
           }
           if ($code -ne 0) { exit $code }
-
+ 
       - name: 回写编译日志（成功/失败都执行）
         if: always()
+        continue-on-error: true
         shell: pwsh
         run: |
           if (-not (Test-Path build-boarding.log)) { "no build log" | Out-File build-boarding.log -Encoding utf8 }
@@ -75,8 +81,15 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add build-boarding.log
           git commit -m "ci: boarding build log" 2>$null
-          if ($LASTEXITCODE -eq 0) { git push } else { Write-Host "无变化，跳过提交" }
-
+          if ($LASTEXITCODE -eq 0) {
+            for ($i = 0; $i -lt 3; $i++) {
+              git pull --rebase origin main 2>$null
+              git push 2>$null
+              if ($LASTEXITCODE -eq 0) { break }
+              Start-Sleep -Seconds 5
+            }
+          } else { Write-Host "无变化，跳过提交" }
+ 
       - name: 上传产物
         if: always()
         uses: actions/upload-artifact@v4
@@ -84,11 +97,11 @@ jobs:
           name: BoardingDistance-dll
           path: |
             BoardingDistance.dll
-            BoardingDistance.ini
-            BoardingDistance.dll.inj
+            ra2kuaisu/BoardingDistance.ini
+            ra2kuaisu/BoardingDistance.dll.inj
             build-boarding.log
           if-no-files-found: ignore
-
+ 
       - name: 编译失败则标记失败
         if: steps.build.outcome == 'failure'
         shell: pwsh
