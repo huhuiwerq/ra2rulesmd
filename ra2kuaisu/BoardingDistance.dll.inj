@@ -1,13 +1,16 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v2）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v4）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  51A3C6 是 InfantryClass 右键上车判定里的 "jne 0x51A4BF"（6 字节），
-;  原语义：步兵与载具不在同一格 -> 转身去走路。
-;  插件把它放宽为"格数差 ≤ MaxCells 也当作同格"。
+;  第一行是功能：51A3C6 = InfantryClass 右键上车判定里的 "jne 0x51A4BF"（6 字节），
+;               原语义"步兵与载具不在同一格就转身走路"，插件把它放宽为
+;               "格数差 ≤ MaxCells 也当作同格"。
+;
+;  第二行是心跳：4D9296 = FootClass::Mission_Enter 里的 "call 0x65AD30"（5 字节），
+;               用来证明 hook 机制本身有没有生效，不改变任何行为。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
-;  与 DLL 放在同一目录（游戏根目录，与 gamemd.exe / Ares.dll 同级）。
 ; ============================================================================
 51A3C6=BoardingDistance_OnCanEnter,6
+4D9296=BoardingDistance_OnMissionEnterPing,5
