@@ -1,14 +1,12 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v6）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v7）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  4D9427 = FootClass::Mission_Enter 里的 "call 0x70D8F0"（5 字节），
-;           也就是引擎"我要走到目标格去"的那一步。
-;           插件在这里按距离决定：够近就直接完成装载，不再走过去。
-;
-;  v6 只有这一条 hook（v4 的心跳 0x4D9296 已移除）。
+;  4D9296 = FootClass::Mission_Enter 里的 "call 0x65AD30"（5 字节）。
+;           这一句在 Mission_Enter 的两条分支之前（有 link / 无 link 都会经过），
+;           所以多选、已建立 link 的单位也能被拦截，不像 v6 只覆盖"无 link"分支。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
-4D9427=BoardingDistance_OnMissionEnter,5
+4D9296=BoardingDistance_OnMissionEnter,5
