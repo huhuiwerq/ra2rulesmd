@@ -1,5 +1,5 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v7)
+//  BoardingDistance.cpp  (v8)
 //  ---------------------------------------------------------------------------
 //  v6 实测：单个单位 4 格内直接进车正常（enter 计数递增），但暴露三个问题：
 //
@@ -127,9 +127,11 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 
     FootClass* pSelf = reinterpret_cast<FootClass*>(R->ESI());
 
-    // 代劳原版调用，返回值写回 EAX（数学上等价于原来的 call）
-    const bool ret = reinterpret_cast<bool(__thiscall*)(FootClass*, int)>(kCallee)(pSelf, 0);
-    R->EAX(ret ? 1u : 0u);
+    // 代劳原版调用。注意：0x65AD30 返回的是**对象指针**（link），不是 bool。
+    // 0x4D92B4 的 push eax 会把这个 EAX 直接当作 QueryCanEnter 的目标参数，
+    // v7 把它截断成 0/1 后，引擎拿“指针 1”去解引用，于是开局就卡死。
+    void* ret = reinterpret_cast<void*(__thiscall*)(FootClass*, int)>(kCallee)(pSelf, 0);
+    R->EAX(static_cast<DWORD>(reinterpret_cast<uintptr_t>(ret)));
 
     if (!pSelf) return kResume;
     if (pSelf->InLimbo) return kResume;                                  // 已经不在场上了
