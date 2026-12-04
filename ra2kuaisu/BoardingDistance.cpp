@@ -1,44 +1,52 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v3, 诊断版)
+//  BoardingDistance.cpp  (v4, 判定版)
 //  ---------------------------------------------------------------------------
-//  v2 的现象：Syringe 日志里能看到 `Recognized DLL: "BoardingDistance.dll"`，
-//  但 BoardingDistance.log 从头到尾不存在。说明 hook 一次都没被调用。
+//  v3 实测结果：日志里只有
+//      load: BoardingDistance v3 dll attached   （出现了两次）
+//  没有 `probe:`，也没有 `hit:`。
 //
-//  可能只剩三种：
-//    A. DLL 根本没被 LoadLibrary（Syringe 只"识别"了文件名）
-//    B. DLL 加载了，但 .inj 里的 hook 条目被 Syringe 静默丢弃（hook 没写进去）
-//    C. hook 写进去了，但 0x51A3C6 在你玩的那条路径里没被调用
+//  ⇒ DLL 确实被 LoadLibrary 了（情况 A 排除）。
+//  ⇒ 但 DllMain 里 CreateThread 起的诊断线程没有真正跑到（loader lock 下不可靠），
+//    所以拿不到 hook 字节状态。
 //
-//  v3 不猜，直接把这三种情况分开：
-//    · DllMain 一进来就用 CreateFile 写一行 `load:`          → 有它说明是 A 之外
-//    · 起一个线程，4 秒后读 0x51A3C6 的首字节并写 `probe:`    → E9 表示已挂，0F 表示没挂
-//    · 主 hook 每次命中都写 `hit:`（限流 200 条）              → 有它说明 C 之外
+//  v4 换一个不依赖线程的办法：再加一条"心跳" hook。
+//    0x4D9296 = FootClass::Mission_Enter 里的 `call 0x65AD30`（5 字节），
+//    只要单位在执行 Enter 任务，这一帧必然经过。
+//    心跳 hook 里我们自己代劳这次 call（同一个函数、同样的 thiscall + 1 个栈参数），
+//    然后把返回值写回 EAX，再跳回 0x4D929B，栈与原版一致。
 //
-//  日志用 CreateFileA/WriteFile 直接写，不依赖 ini、不依赖 CRT 的 fopen。
+//  于是三种情况可以彻底分开：
+//    · 有 load:，有 hb:，有 hit:   → 一切正常
+//    · 有 load:，无 hb:            → .inj 的 hook 条目根本没被采纳（情况 B）
+//    · 有 load:，有 hb:，无 hit:   → hook 机制正常，但 0x51A3C6 没被调用（情况 C）
 //
-//  功能逻辑与 v2 相同：0x51A3C6 的 jne 放宽为"格数差 ≤ MaxCells"。
+//  功能逻辑与 v2/v3 相同：把 0x51A3C6 的 jne 放宽成"格数差 ≤ MaxCells"。
 // ===========================================================================
-
+ 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-
+ 
 #include <Windows.h>
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
-
+ 
 #include <YRPP.h>
 #include <Syringe.h>
-
+ 
 // ---------------------------------------------------------------------------
 // 地址（本机 gamemd.exe 反汇编确认）
 // ---------------------------------------------------------------------------
-static constexpr uintptr_t kProbeAddr       = 0x0051A3C6; // jne rel32 起始，hook 后应为 E9
+static constexpr uintptr_t kMainHookAddr    = 0x0051A3C6; // jne rel32（6 字节）
 static constexpr uintptr_t kResumeSameCell  = 0x0051A3DA; // 当作同格，继续 QueryCanEnter
 static constexpr uintptr_t kResumeGoMission = 0x0051A4BF; // 原版：去走路
-
+ 
+static constexpr uintptr_t kPingHookAddr    = 0x004D9296; // call 0x65AD30（5 字节）
+static constexpr uintptr_t kPingCallee      = 0x0065AD30;
+static constexpr uintptr_t kPingResume      = 0x004D929B; // call 的下一条 test eax,eax
+ 
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
@@ -49,11 +57,12 @@ struct Config {
     char  IniPath[MAX_PATH] = {};
 };
 static Config g_cfg;
-static bool   g_inited = false;
+static bool   g_inited  = false;
 static int    g_hitLines = 0;
-
+static int    g_hbLines  = 0;
+ 
 // ---------------------------------------------------------------------------
-// 裸写日志：不依赖 ini / CRT 文件流，DllMain 里也能用
+// 裸写日志
 // ---------------------------------------------------------------------------
 static void RawLog(const char* text) {
     char exe[MAX_PATH] = {};
@@ -62,11 +71,11 @@ static void RawLog(const char* text) {
     char* slash = strrchr(exe, '\\');
     if (slash) *(slash + 1) = '\0';
     snprintf(path, MAX_PATH, "%sBoardingDistance.log", exe);
-
+ 
     HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
-
+ 
     SYSTEMTIME st; GetLocalTime(&st);
     char line[512];
     int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\r\n",
@@ -75,78 +84,81 @@ static void RawLog(const char* text) {
     if (n > 0) WriteFile(h, line, (DWORD)n, &written, nullptr);
     CloseHandle(h);
 }
-
+ 
 static void Log(const char* fmt, ...) {
     if (!g_cfg.Verbose) return;
     char buf[400];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     RawLog(buf);
 }
-
+ 
 static void EnsureInit() {
     if (g_inited) return;
     g_inited = true;
-
+ 
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     char* slash = strrchr(exe, '\\');
     if (slash) *(slash + 1) = '\0';
     snprintf(g_cfg.IniPath, MAX_PATH, "%sBoardingDistance.ini", exe);
-
+ 
     const char* sec = "BoardingDistance";
     g_cfg.Enabled  = GetPrivateProfileIntA(sec, "Enabled", 1, g_cfg.IniPath) != 0;
     g_cfg.MaxCells = GetPrivateProfileIntA(sec, "MaxCells", 2, g_cfg.IniPath);
     g_cfg.Verbose  = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
-
-    Log("init v3: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
+ 
+    Log("init v4: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
 }
-
+ 
 // ---------------------------------------------------------------------------
-// 诊断线程：4 秒后看 hook 有没有被写进来
+// 心跳 hook：0x4D9296 的 call 0x65AD30
+//   原指令：push 0 ; call 0x65AD30 ; test eax,eax
+//   我们自己代劳这次调用（thiscall，ecx = esi = 单位，栈上 1 个参数 0）
 // ---------------------------------------------------------------------------
-static DWORD WINAPI DiagThread(LPVOID) {
-    Sleep(4000);
-    const BYTE b = *reinterpret_cast<const BYTE*>(kProbeAddr);
-    char buf[200];
-    const char* verdict =
-        (b == 0xE9) ? "已挂 (jmp)" :
-        (b == 0x0F) ? "未挂 (仍是 jne 0F 85)" : "未知字节";
-    snprintf(buf, sizeof(buf), "probe: byte@0051A3C6=0x%02X -> %s", b, verdict);
-    RawLog(buf);
-    return 0;
+EXPORT_FUNC(BoardingDistance_OnMissionEnterPing)
+{
+    EnsureInit();
+ 
+    FootClass* pThis = reinterpret_cast<FootClass*>(R->ESI());
+    if (g_hbLines < 5) {
+        ++g_hbLines;
+        Log("hb: Mission_Enter reached, this=%p", pThis);
+    }
+ 
+    const bool ret = reinterpret_cast<bool(__thiscall*)(FootClass*, int)>(kPingCallee)(pThis, 0);
+    R->EAX(ret ? 1u : 0u);
+    return kPingResume;
 }
-
+ 
 // ---------------------------------------------------------------------------
-// 唯一 hook：0x51A3C6 的 jne 0x51A4BF（6 字节）
+// 主 hook：0x51A3C6 的 jne 0x51A4BF
 //   进入时 EAX = 步兵 CellStruct*，EBX = 载具 CellStruct*
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnCanEnter)
 {
     EnsureInit();
-
+ 
     const short* pMy = reinterpret_cast<const short*>(R->EAX());
     const short* pTg = reinterpret_cast<const short*>(R->EBX());
     if (!pMy || !pTg) return kResumeGoMission;
-
+ 
     int dx = pMy[0] - pTg[0]; if (dx < 0) dx = -dx;
     int dy = pMy[1] - pTg[1]; if (dy < 0) dy = -dy;
     const int lim = g_cfg.Enabled ? g_cfg.MaxCells : 0;
     const bool ok = (dx <= lim && dy <= lim);
-
+ 
     if (g_hitLines < 200) {
         ++g_hitLines;
         Log("hit: dx=%d dy=%d lim=%d -> %s", dx, dy, lim, ok ? "当作同格" : "去走路");
     }
     return ok ? kResumeSameCell : kResumeGoMission;
 }
-
+ 
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v3 dll attached");
-        // 线程要等 loader lock 释放才会真正跑，Sleep 之后再探针
-        CreateThread(nullptr, 0, &DiagThread, nullptr, 0, nullptr);
+        RawLog("load: BoardingDistance v4 dll attached");
     }
     return TRUE;
 }
