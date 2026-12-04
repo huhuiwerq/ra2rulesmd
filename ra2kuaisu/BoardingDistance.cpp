@@ -1,25 +1,29 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v6)
+//  BoardingDistance.cpp  (v7)
 //  ---------------------------------------------------------------------------
-//  v5 的实测把问题彻底说清了：
-//      hit: dx=0 dy=0 (leptons 64/64) lim=4 esi=26A16448 edi=1864F370 -> 当作同格
-//  · esi ≠ edi（不是同一对象，坐标读法正确）
-//  · lepton 差只有 64（0.25 格），整场只命中 1 次
-//  ⇒ 0x51A3C6 那道 jne 是"步兵已经走到载具旁边之后的最终确认"，不是
-//    "要不要走过去"的决策点。远处右键时引擎先派 Enter 任务让人走过去，
-//    到达后才走到那里，所以永远是 dx=0，在那放宽等于没事发生。
+//  v6 实测：单个单位 4 格内直接进车正常（enter 计数递增），但暴露三个问题：
 //
-//  v6 换回真正能拦截"派发移动"的位置：FootClass::Mission_Enter 里的
-//  `call 0x70D8F0`（0x4D9427，5 字节）。这段的含义是：
-//      0x70D8F0 取目标的进入格 → 与自己不同格 → SetDestination + QueueMission(Move) → 返回 true
-//  也就是"我要走过去"的那一刻。v6 在这里判断距离，够近就直接完成装载，
-//  不再走过去：
-//      ① 撤销刚下达的移动（SetDestination(nullptr, true)）
-//      ② pPassenger->Transporter(+0x11C) = 载具
-//      ③ 调 0x4DE630（原版 0x51A46E 处调的就是这个虚函数，内部转 EnterTransport）
-//      ④ 直接跳到函数尾部算延迟（0x4D946C），本帧不再走后续
+//   1. 多选后仍要走到附近才进车
+//      原因：v6 挂的 0x4D9427 在 Mission_Enter 的"无 link"分支上；
+//      多选/已建立 link 时引擎走 0x4D92ED 那条分支，根本不会到 0x4D9427。
 //
-//  装载前自己做容量检查（Passengers / NumPassengers），避免塞爆。
+//   2. 从战斗要塞放出后，坦克又被装回去、再出来，反复
+//      原因：放出后乘客的 EnterTarget(+0x500) 仍指着要塞，Mission 还是 Enter，
+//      于是 v6 的 hook 立刻又把它装回去。
+//
+//   3. 多次之后游戏卡死
+//      同上，反复进入/放出会让载具的乘客链和 InLimbo 状态错乱，最终卡死。
+//
+//  v7 的改法：
+//   · hook 前移到函数更早的位置 0x4D9296（`call 0x65AD30`，5 字节）。
+//     这一句在两条分支之前，多选、有 link、无 link 全都会经过，覆盖问题 1。
+//   · 装载成功后**主动清空 EnterTarget(+0x500) 与 Destination(+0x5A4)**，
+//     让下一帧 0x70D8F0 直接返回"无目标"，不会再装第二次 → 解决问题 2。
+//   · 装载前增加两道闸：Transporter(+0x11C) 已非空（已在车里）、目标 InLimbo，
+//     任何一条成立就直接放行 → 减少问题 3 的状态错乱。
+//
+//  原版 call 由我们代劳（同样的 thiscall + 一个栈参数 0），返回值写回 EAX，
+//  再跳回 0x4D929B，栈与原版一致。
 // ===========================================================================
 
 #ifndef NOMINMAX
@@ -38,14 +42,14 @@
 // ---------------------------------------------------------------------------
 // 地址与偏移（本机 gamemd.exe 反汇编确认）
 // ---------------------------------------------------------------------------
-static constexpr uintptr_t kCallUpdateEnter   = 0x004D9427; // Mission_Enter 里的 call 0x70D8F0
-static constexpr uintptr_t kResumeAfterCall   = 0x004D942C; // call 下一条：test al,al
-static constexpr uintptr_t kJumpTail          = 0x004D946C; // Mission_Enter 尾部（算延迟帧）
-static constexpr uintptr_t kUpdateEnterFn     = 0x0070D8F0; // 派发移动到进入格
-static constexpr uintptr_t kEnterTransportWrap = 0x004DE630; // 虚函数体：Transporter 赋值+EnterTransport
+static constexpr uintptr_t kCallee         = 0x0065AD30; // 0x4D9296 原本 call 的
+static constexpr uintptr_t kResume         = 0x004D929B; // call 的下一条 test eax,eax
+static constexpr uintptr_t kJumpTail       = 0x004D946C; // Mission_Enter 尾部（算延迟帧）
+static constexpr uintptr_t kEnterTransportWrap = 0x004DE630; // Transporter 赋值 + EnterTransport
 
-static constexpr int kEnterTargetOffset = 0x500; // FootClass 内"要进去的目标"
-static constexpr int kTransporterOffset = 0x11C; // TechnoClass 内 Transporter
+static constexpr int kEnterTargetOffset = 0x500; // FootClass::EnterTarget
+static constexpr int kDestinationOffset = 0x5A4; // FootClass::Destination
+static constexpr int kTransporterOffset = 0x11C; // TechnoClass::Transporter
 static constexpr int kLocationOffset    = 0x9C;  // ObjectClass::Location
 static constexpr int kLeptonPerCell     = 256;
 
@@ -111,37 +115,36 @@ static void EnsureInit() {
     g_cfg.Verbose  = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
 
-    Log("init v6: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
-}
-
-// 回到 0x4D942C 前必须写 AL（那里是 test al,al）
-static DWORD ResumeWith(REGISTERS* R, bool al) {
-    R->EAX((R->EAX() & 0xFFFFFF00u) | (al ? 1u : 0u));
-    return kResumeAfterCall;
+    Log("init v7: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
 }
 
 // ---------------------------------------------------------------------------
-// 主 hook：Mission_Enter 里的 call 0x70D8F0
+// 主 hook：Mission_Enter 里的 call 0x65AD30（0x4D9296，5 字节）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 {
     EnsureInit();
 
     FootClass* pSelf = reinterpret_cast<FootClass*>(R->ESI());
-    if (!pSelf || pSelf->InLimbo) return ResumeWith(R, false);
 
-    // 原 call 已被 hook 覆盖，必须自己调，否则"派发移动"这一步会断链
-    const bool vanilla = reinterpret_cast<bool(__thiscall*)(FootClass*)>(kUpdateEnterFn)(pSelf);
-    if (!vanilla) return ResumeWith(R, false);   // false = 已同格/目标无效，交回原逻辑
+    // 代劳原版调用，返回值写回 EAX（数学上等价于原来的 call）
+    const bool ret = reinterpret_cast<bool(__thiscall*)(FootClass*, int)>(kCallee)(pSelf, 0);
+    R->EAX(ret ? 1u : 0u);
 
-    if (!g_cfg.Enabled || g_cfg.MaxCells <= 0) return ResumeWith(R, true);
+    if (!pSelf) return kResume;
+    if (pSelf->InLimbo) return kResume;                                  // 已经不在场上了
+    if (*reinterpret_cast<void**>(reinterpret_cast<char*>(pSelf) + kTransporterOffset))
+        return kResume;                                                   // 已在某个载具里
+    if (!g_cfg.Enabled || g_cfg.MaxCells <= 0) return kResume;
 
     void* pRaw = *reinterpret_cast<void**>(reinterpret_cast<char*>(pSelf) + kEnterTargetOffset);
-    if (!pRaw) return ResumeWith(R, true);
+    if (!pRaw) return kResume;
 
-    AbstractClass* pTarget = reinterpret_cast<AbstractClass*>(pRaw);
+    ObjectClass* pTarget = reinterpret_cast<ObjectClass*>(pRaw);
+    if (pTarget->InLimbo) return kResume;                                 // 目标已进 limbo（例如刚被装走）
+
     const AbstractType wt = pTarget->WhatAmI();
-    if (wt != AbstractType::Unit && wt != AbstractType::Building) return ResumeWith(R, true);
+    if (wt != AbstractType::Unit && wt != AbstractType::Building) return kResume;
 
     const RawCoord* a = reinterpret_cast<const RawCoord*>(reinterpret_cast<const char*>(pSelf) + kLocationOffset);
     const RawCoord* b = reinterpret_cast<const RawCoord*>(reinterpret_cast<const char*>(pTarget) + kLocationOffset);
@@ -152,23 +155,26 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 
     if (dx > g_cfg.MaxCells || dy > g_cfg.MaxCells) {
         if (g_lines < 200) { ++g_lines; Log("walk: dx=%d dy=%d lim=%d -> 继续走过去", dx, dy, g_cfg.MaxCells); }
-        return ResumeWith(R, true);
+        return kResume;
     }
 
-    // 容量检查，避免把载具塞爆
     TechnoClass* pTrans = reinterpret_cast<TechnoClass*>(pTarget);
     TechnoTypeClass* pType = pTrans->GetTechnoType();
     if (!pType || pType->Passengers <= 0 || pTrans->Passengers.NumPassengers >= pType->Passengers) {
-        if (g_lines < 200) { ++g_lines; Log("deny: 载具满员或不可载人 (cap=%d, cur=%d)", pType ? pType->Passengers : -1, pTrans->Passengers.NumPassengers); }
-        return ResumeWith(R, true);
+        if (g_lines < 200) { ++g_lines; Log("deny: 满员或不可载人 (cap=%d, cur=%d)", pType ? pType->Passengers : -1, pTrans->Passengers.NumPassengers); }
+        return kResume;
     }
 
     // ① 撤销刚下达的移动
     pSelf->SetDestination(nullptr, true);
     // ② 登记 Transporter
     *reinterpret_cast<void**>(reinterpret_cast<char*>(pSelf) + kTransporterOffset) = pTarget;
-    // ③ 执行装载（内部转 EnterTransport）
+    // ③ 装载（内部转 EnterTransport）
     reinterpret_cast<void(__thiscall*)(TechnoClass*, FootClass*)>(kEnterTransportWrap)(pTrans, pSelf);
+    // ④ 关键：清掉"进入目标"和 Destination，防止下一帧又装一次
+    //    （战斗要塞放出乘客后，EnterTarget 仍指着要塞，不清就会立刻被装回去）
+    *reinterpret_cast<void**>(reinterpret_cast<char*>(pSelf) + kEnterTargetOffset) = nullptr;
+    *reinterpret_cast<void**>(reinterpret_cast<char*>(pSelf) + kDestinationOffset) = nullptr;
 
     if (g_lines < 200) {
         ++g_lines;
@@ -181,7 +187,7 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v6 dll attached");
+        RawLog("load: BoardingDistance v7 dll attached");
     }
     return TRUE;
 }
