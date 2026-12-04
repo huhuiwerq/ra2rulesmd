@@ -1,26 +1,20 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v4, 判定版)
+//  BoardingDistance.cpp  (v5)
 //  ---------------------------------------------------------------------------
-//  v3 实测结果：日志里只有
-//      load: BoardingDistance v3 dll attached   （出现了两次）
-//  没有 `probe:`，也没有 `hit:`。
+//  v4 实测：即使把步兵放到 5 格外右键载具，日志依然是 `hit: dx=0 dy=0`。
+//  ⇒ 说明 v4 读的 EAX/EBX 并不是"两个单位的格子指针"。
+//    0x51A3A9 / 0x51A3BA 处的 `call [edx+0x1B8]` 大概率返回同一个临时/静态
+//    缓冲区（或返回的指针与传入缓冲无关），两次读到的必然是同一份数据，
+//    所以差值恒为 0。这个读法作废。
 //
-//  ⇒ DLL 确实被 LoadLibrary 了（情况 A 排除）。
-//  ⇒ 但 DllMain 里 CreateThread 起的诊断线程没有真正跑到（loader lock 下不可靠），
-//    所以拿不到 hook 字节状态。
+//  v5 改用最可靠的一处数据：ESI（步兵自身）与 EDI（目标载具）的
+//  ObjectClass::Location（+0x9C，CoordStruct，单位 lepton）。
+//    这条偏移在 0x71069E 处被引擎自己用过（lea ecx,[esi+0x9C] + 复制 3 个 DWORD），
+//    也曾在 v1 的 snap 日志里验证过数值会随单位移动而变。
+//    1 格 = 256 leptons，所以 dx = |ΔX|/256。
 //
-//  v4 换一个不依赖线程的办法：再加一条"心跳" hook。
-//    0x4D9296 = FootClass::Mission_Enter 里的 `call 0x65AD30`（5 字节），
-//    只要单位在执行 Enter 任务，这一帧必然经过。
-//    心跳 hook 里我们自己代劳这次 call（同一个函数、同样的 thiscall + 1 个栈参数），
-//    然后把返回值写回 EAX，再跳回 0x4D929B，栈与原版一致。
-//
-//  于是三种情况可以彻底分开：
-//    · 有 load:，有 hb:，有 hit:   → 一切正常
-//    · 有 load:，无 hb:            → .inj 的 hook 条目根本没被采纳（情况 B）
-//    · 有 load:，有 hb:，无 hit:   → hook 机制正常，但 0x51A3C6 没被调用（情况 C）
-//
-//  功能逻辑与 v2/v3 相同：把 0x51A3C6 的 jne 放宽成"格数差 ≤ MaxCells"。
+//  日志同时打印 lepton 原始差值，方便核对"格"的换算到底对不对。
+//  功能语义不变：格差 ≤ MaxCells 就跳 0x51A3DA（当作同格），否则跳 0x51A4BF（去走路）。
 // ===========================================================================
  
 #ifndef NOMINMAX
@@ -37,15 +31,15 @@
 #include <Syringe.h>
  
 // ---------------------------------------------------------------------------
-// 地址（本机 gamemd.exe 反汇编确认）
+// 地址与偏移（本机 gamemd.exe 反汇编确认）
 // ---------------------------------------------------------------------------
-static constexpr uintptr_t kMainHookAddr    = 0x0051A3C6; // jne rel32（6 字节）
 static constexpr uintptr_t kResumeSameCell  = 0x0051A3DA; // 当作同格，继续 QueryCanEnter
 static constexpr uintptr_t kResumeGoMission = 0x0051A4BF; // 原版：去走路
  
-static constexpr uintptr_t kPingHookAddr    = 0x004D9296; // call 0x65AD30（5 字节）
-static constexpr uintptr_t kPingCallee      = 0x0065AD30;
-static constexpr uintptr_t kPingResume      = 0x004D929B; // call 的下一条 test eax,eax
+static constexpr int kLocationOffset = 0x9C;   // ObjectClass::Location（CoordStruct）
+static constexpr int kLeptonPerCell  = 256;    // 1 格 = 256 leptons
+ 
+struct RawCoord { int X, Y, Z; };
  
 // ---------------------------------------------------------------------------
 // 配置
@@ -57,12 +51,11 @@ struct Config {
     char  IniPath[MAX_PATH] = {};
 };
 static Config g_cfg;
-static bool   g_inited  = false;
+static bool   g_inited   = false;
 static int    g_hitLines = 0;
-static int    g_hbLines  = 0;
  
 // ---------------------------------------------------------------------------
-// 裸写日志
+// 写日志
 // ---------------------------------------------------------------------------
 static void RawLog(const char* text) {
     char exe[MAX_PATH] = {};
@@ -87,7 +80,7 @@ static void RawLog(const char* text) {
  
 static void Log(const char* fmt, ...) {
     if (!g_cfg.Verbose) return;
-    char buf[400];
+    char buf[420];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     RawLog(buf);
 }
@@ -108,49 +101,39 @@ static void EnsureInit() {
     g_cfg.Verbose  = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
  
-    Log("init v4: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
+    Log("init v5: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
 }
  
 // ---------------------------------------------------------------------------
-// 心跳 hook：0x4D9296 的 call 0x65AD30
-//   原指令：push 0 ; call 0x65AD30 ; test eax,eax
-//   我们自己代劳这次调用（thiscall，ecx = esi = 单位，栈上 1 个参数 0）
-// ---------------------------------------------------------------------------
-EXPORT_FUNC(BoardingDistance_OnMissionEnterPing)
-{
-    EnsureInit();
- 
-    FootClass* pThis = reinterpret_cast<FootClass*>(R->ESI());
-    if (g_hbLines < 5) {
-        ++g_hbLines;
-        Log("hb: Mission_Enter reached, this=%p", pThis);
-    }
- 
-    const bool ret = reinterpret_cast<bool(__thiscall*)(FootClass*, int)>(kPingCallee)(pThis, 0);
-    R->EAX(ret ? 1u : 0u);
-    return kPingResume;
-}
- 
-// ---------------------------------------------------------------------------
-// 主 hook：0x51A3C6 的 jne 0x51A4BF
-//   进入时 EAX = 步兵 CellStruct*，EBX = 载具 CellStruct*
+// 主 hook：0x51A3C6 的 jne 0x51A4BF（6 字节）
+//   ESI = 步兵自身，EDI = 目标（载具）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnCanEnter)
 {
     EnsureInit();
  
-    const short* pMy = reinterpret_cast<const short*>(R->EAX());
-    const short* pTg = reinterpret_cast<const short*>(R->EBX());
-    if (!pMy || !pTg) return kResumeGoMission;
+    void* pSelf   = reinterpret_cast<void*>(R->ESI());
+    void* pTarget = reinterpret_cast<void*>(R->EDI());
+    if (!pSelf || !pTarget) return kResumeGoMission;
  
-    int dx = pMy[0] - pTg[0]; if (dx < 0) dx = -dx;
-    int dy = pMy[1] - pTg[1]; if (dy < 0) dy = -dy;
+    const RawCoord* a = reinterpret_cast<const RawCoord*>(reinterpret_cast<const char*>(pSelf) + kLocationOffset);
+    const RawCoord* b = reinterpret_cast<const RawCoord*>(reinterpret_cast<const char*>(pTarget) + kLocationOffset);
+ 
+    int dxl = a->X - b->X; if (dxl < 0) dxl = -dxl;
+    int dyl = a->Y - b->Y; if (dyl < 0) dyl = -dyl;
+    const int dx = dxl / kLeptonPerCell;
+    const int dy = dyl / kLeptonPerCell;
+ 
     const int lim = g_cfg.Enabled ? g_cfg.MaxCells : 0;
     const bool ok = (dx <= lim && dy <= lim);
  
     if (g_hitLines < 200) {
         ++g_hitLines;
-        Log("hit: dx=%d dy=%d lim=%d -> %s", dx, dy, lim, ok ? "当作同格" : "去走路");
+        const bool sameObj = (pSelf == pTarget);
+        Log("hit: dx=%d dy=%d (leptons %d/%d) lim=%d esi=%p edi=%p%s -> %s",
+            dx, dy, dxl, dyl, lim, pSelf, pTarget,
+            sameObj ? " [ESI==EDI 同一对象!]" : "",
+            ok ? "当作同格" : "去走路");
     }
     return ok ? kResumeSameCell : kResumeGoMission;
 }
@@ -158,7 +141,7 @@ EXPORT_FUNC(BoardingDistance_OnCanEnter)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v4 dll attached");
+        RawLog("load: BoardingDistance v5 dll attached");
     }
     return TRUE;
 }
