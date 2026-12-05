@@ -1,64 +1,57 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v28)
-//  —— 框选仍然全部走过去：修“有 link 时拿不到目标”
+//  BoardingDistance.cpp  (v29)
+//  —— ① link 提到最优先 ② 合并重复日志 ③ 补齐上车后的 Transporter / 状态清理
 //  ---------------------------------------------------------------------------
-//  v27 实测（2026-12-05 17:08）三处 hook 全部装上（hb[nolink]/hb[link]/hb[enter] 齐现），
-//  但用户反馈：**框选的部队全部走到要塞旁边排队进去**。逐条对日志：
+//  v28 实测（2026-12-05 18:24）：框选已打通 —— `walk[link|destination]` 从 dx=10
+//  逐秒降到 dx=7，随后 `act[link|destination] dx=5/4/2/1 -> 装载`，四批均如此。
+//  但留下两个问题：
 //
-//      17:08:19 hb[link]:  first call (0x4D929B) eax=1A3BA128 esi=1A3FF3A8
-//      17:08:19 hb[enter]: first call (0x4D92ED) esi=1A3FF3A8
+//  (1) 目标取错的风险
+//      `walk[enter|destination]: dx=130 dy=145 tgt=1966E040` 而同一帧 link=1A4C41D0
+//      —— Destination 并不总是“要进的载具”，它只是寻路终点。v28 里 destination
+//      排在 link 前面，万一 destination 恰好是 5 格内的另一个对象，就会装错载体。
+//      v29 把顺序改成 **link → enterTarget → destination**：link 是 0x65AD30 返回的
+//      `[this+0xE4][0]`，是引擎自己认定的“当前进入目标”，语义最硬。
 //
-//  同一个单位走完 link → CanEnter(0xE) 返回 1，可那一秒里既没有 walk[link]、
-//  也没有 walk[enter]、更没有 skip[...]。而这两处都传了 verboseWalk=true，
-//  超限必记一行、vtable 校验失败也会记 —— 全都没有，只能是
-//  `TryBoard` 在 `[self+0x500]`（EnterTarget）这一关静默返回了。
+//  (2) 日志成对重复
+//      同一兵同一帧既过 0x4D929B 又过 0x4D92ED，两处都判超限 → walk[link|…] 与
+//      walk[enter|…] 各打一行。v29 让 hook3 不记 walk（它只是 link 分支的后续步骤），
+//      只留 hook1（无 link）与 hook2（有 link）各一行。
 //
-//  结论：**有 link 时 EnterTarget 是空的**，判定没有目标可量，于是放行原版 →
-//  全部走到同格。真干活的只有无 link 分支的 0x4D9427（那条 +0x500 有值）。
-//  之前 15:32 那批 act[nolink] 是单选测出来的，不是框选。
+//  (3) 放出坦克时被吐回“原先上车的位置”
+//      反汇编 0x73A6E8（原版上车之后的完整收尾，ebp=乘客、esi=载具）：
+//          73a6e8  push 0 / ecx=ebp / call 0x70C610
+//          73a6f5  mov BYTE [ebp+0x8C],0
+//          73a6fc  mov DWORD [ebp+0xC4],0
+//          73a706  push 0 / ecx=ebp / call 0x70DE00
+//          73a70f  push 0 / ecx=ebp / call 0x70DDD0
+//          73a740  call [esi+0x394]        ; EnterTransport(乘客)，内部 0x710670
+//          73a768  mov [ebp+0x11C],esi     ; ★ 乘客.Transporter = 载具
+//          73a77c  call 0x710550           ; 仅当 [type+0x5E4] 非 0
 //
-//  v28 的改法：目标不再只认 +0x500，改成三级回退，每一级都过同一套校验
-//  （Readable + vtable 在映像段内 + 不是自己）：
+//      v20 起我们只调了 `0x710670`（PassengerList::Add），**没写 `[乘客+0x11C]`**，
+//      乘客因此不知道自己挂在哪辆车上；放出时引擎只能按乘客自己的旧坐标放人，
+//      于是全都吐回当初上车的位置。
 //
-//      1) +0x500  EnterTarget     —— 无 link 分支的老路
-//      2) +0x5A4  Destination     —— 框选时这里就是本次要进的载具
-//                                    （0x4D93FC 把它当参数 push 给 [edx+0x480] SetDestination，
-//                                      是对象指针不是坐标）
-//      3) EAX     link 指针        —— 0x65AD30 返回的 [this+0xE4][0]
+//      v29 在 Add 之后补写 `[self+0x11C] = 目标载具`，并按原版顺序清 `+0x8C`（byte）
+//      与 `+0xC4`（dword）。这三步都是原版同位置会做的事，不改语义。
 //
-//  日志会写明目标来自哪一级（act[link|destination]、act[enter|enterTarget]），
-//  三级都空时记一条 `notgt[...]`。下一轮日志就能确认 +0x5A4 到底是不是要塞。
-//
-//  风险控制：Destination 若指向地面格子之类的非对象，vtable 不在映像段内会被挡掉；
-//  指向自己也会被挡；装载前另有 Readable 复查。
+//  仍不做的：0x70C610 / 0x70DE00 / 0x70DDD0 / 0x471FF0 / [eax+0xD4] / 0x710550
+//  —— 它们与“放出位置”无关，且需要正确的任务/寄主状态，贸然调用风险大于收益。
+//  如果补完 +0x11C 后放出位置仍然不对，再从这几个里逐个试。
 // ===========================================================================
 //
-//  Mission_Enter（0x4D9290）实际指令与三个挂点：
-//
-//      4d9290  push ecx
-//      4d9291  push esi
-//      4d9292  mov  esi,ecx
-//      4d9294  push 0x0
+//  Mission_Enter（0x4D9290）挂点：
 //      4d9296  call 0x65AD30          ; 取 link（[this+0xE4] 数组第 0 项）
-//      4d929b  85 c0        test eax,eax      ← hook2 覆盖 10 字节，到 0x4D92A5
-//      4d929d  75 13        jne  0x4D92B2
-//      4d929f  8b 8e 18 02 00 00  mov ecx,[esi+0x218]  （被覆盖，回调补写）
+//      4d929b  85 c0 / 75 13 / 8b 8e 18 02 00 00   ← hook2，10 字节到 0x4D92A5
 //      4d92a5  call 0x40DD70          ; 取 EnterTarget → 写 +0x500
-//      4d92aa  test eax,eax
 //      4d92ac  je   0x4D9425          ; 无进入目标 → 空闲分支
-//      4d92b2  mov  edx,[esi]         （有 link 分支）
-//      4d92b9  call [edx+0x278]       ; CanEnter(0xE, link)
-//      4d92bf  cmp  eax,1
-//      4d92c2  je   0x4D92ED          ; 入口一
-//      4d92c4  mov  al,[esi+0x418]
-//      4d92cc  jne  0x4D92ED          ; 入口二
-//      4d92e8  jmp  0x4D946C
-//      4d92ed  8b 86 a4 05 00 00  mov eax,[esi+0x5a4]  ← hook3 覆盖 6 字节，到 0x4D92F3
-//      4d92f3  85 c0        test eax,eax
-//      4d9425  ...（空闲分支，0x4D9427 处 call 0x70D8F0）← hook1，5 字节
-//      4d946c  ...（函数尾部）
+//      4d92c2  je   0x4D92ED / 4d92cc jne 0x4D92ED ; CanEnter 允许的两条入口
+//      4d92ed  8b 86 a4 05 00 00      ← hook3，6 字节到 0x4D92F3
+//      4d9427  call 0x70D8F0          ← hook1，5 字节
+//      4d946c  函数尾部
 //
-//  .inj 三行，长度均 ≥ 5（Syringe 写 jmp rel32 至少需要 5 字节，不足会被静默跳过）：
+//  .inj 三行，长度均 ≥ 5（Syringe 写 jmp rel32 至少需 5 字节）：
 //      4D9427=BoardingDistance_OnMissionEnter,5
 //      4D929B=BoardingDistance_OnLinkFetch,A
 //      4D92ED=BoardingDistance_OnEnterAllowed,6
@@ -84,9 +77,9 @@ static constexpr uintptr_t kJumpTail        = 0x004D946C;
 static constexpr uintptr_t kUpdateEnter     = 0x0070D8F0;
 static constexpr uintptr_t kPassengersAdd   = 0x00710670;
 
-static constexpr uintptr_t kLinkBranch      = 0x004D92B2; // 有 link 分支
-static constexpr uintptr_t kNoLinkBranch    = 0x004D92A5; // 无 link：mov ecx,[esi+0x218] 由回调补写后跳这里
-static constexpr uintptr_t kEnterAllowed    = 0x004D92F3; // mov eax,[esi+0x5a4] 的下一条
+static constexpr uintptr_t kLinkBranch      = 0x004D92B2;
+static constexpr uintptr_t kNoLinkBranch    = 0x004D92A5;
+static constexpr uintptr_t kEnterAllowed    = 0x004D92F3;
 
 // ---------------------------------------------------------------------------
 // 偏移
@@ -97,6 +90,9 @@ static constexpr int kLocationOff   = 0x9C;
 static constexpr int kLeptonPerCell = 256;
 static constexpr int kDestA         = 0x5A0;
 static constexpr int kDestB         = 0x5A4;
+static constexpr int kTransporter   = 0x11C;   // ★ 乘客.Transporter，原版 0x73A768 写它
+static constexpr int kState8C       = 0x8C;    // 原版 0x73A6F5 清 byte
+static constexpr int kStateC4       = 0xC4;    // 原版 0x73A6FC 清 dword
 
 static constexpr size_t kSelfReadable   = 0x680;
 static constexpr size_t kTargetReadable = 0xB0;
@@ -161,7 +157,6 @@ static void Log(const char* fmt, ...) {
     RawLog(buf);
 }
 
-// 心跳：每次进程对每个 hook 只写一次，绕过限流。
 static void BeatOnce(volatile LONG* flag, const char* fmt, ...) {
     if (InterlockedExchange(flag, 1) != 0) return;
     char buf[300];
@@ -171,7 +166,7 @@ static void BeatOnce(volatile LONG* flag, const char* fmt, ...) {
 static volatile LONG g_hbNolink = 0;
 static volatile LONG g_hbLink   = 0;
 static volatile LONG g_hbEnter  = 0;
-static volatile LONG g_ntOnce   = 0;   // 三级目标全空，只记一次
+static volatile LONG g_ntOnce   = 0;
 
 static void EnsureInit() {
     if (g_inited) return;
@@ -195,7 +190,7 @@ static void EnsureInit() {
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v28: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
+    Log("init v29: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.DryRun, (int)g_cfg.ClearAfter,
         g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
 }
@@ -229,7 +224,6 @@ static bool InImage(uintptr_t p) {
     return mbi.Type == MEM_IMAGE;
 }
 
-// 是不是一个“活对象”：vtable 在映像段内，且不是自己
 static bool IsLiveObj(uintptr_t p, uintptr_t self) {
     if (!p || p == self) return false;
     if (!Readable(reinterpret_cast<void*>(p), kTargetReadable)) return false;
@@ -237,16 +231,16 @@ static bool IsLiveObj(uintptr_t p, uintptr_t self) {
     return vt && InImage(vt);
 }
 
-// 三级目标回退：EnterTarget → Destination → link
+// 目标优先级：link（引擎认定的进入目标）→ EnterTarget → Destination
 static uintptr_t ResolveTarget(uintptr_t self, uintptr_t linkHint, const char** srcOut)
 {
+    if (IsLiveObj(linkHint, self)) { *srcOut = "link"; return linkHint; }
+
     const uintptr_t enterTarget = *reinterpret_cast<uintptr_t*>(self + kEnterTarget);
     if (IsLiveObj(enterTarget, self)) { *srcOut = "enterTarget"; return enterTarget; }
 
     const uintptr_t dest = *reinterpret_cast<uintptr_t*>(self + kDestB);
     if (IsLiveObj(dest, self)) { *srcOut = "destination"; return dest; }
-
-    if (IsLiveObj(linkHint, self)) { *srcOut = "link"; return linkHint; }
 
     *srcOut = "none";
     return 0;
@@ -300,21 +294,28 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk, uintptr_
 
     if (!Readable(reinterpret_cast<void*>(tgt), kSelfReadable)) return false;
 
+    // 按 0x73A6E8 的原版顺序：先清状态，再入乘客表，最后写 Transporter
+    *reinterpret_cast<uint8_t*>(self + kState8C) = 0;
+    *reinterpret_cast<uint32_t*>(self + kStateC4) = 0;
     *reinterpret_cast<void**>(self + kEnterTarget) = nullptr;
     if (g_cfg.ClearAfter) {
         *reinterpret_cast<void**>(self + kDestA) = nullptr;
         *reinterpret_cast<void**>(self + kDestB) = nullptr;
     }
+
     reinterpret_cast<void(__thiscall*)(void*, void*)>(kPassengersAdd)(
         reinterpret_cast<void*>(tgt), reinterpret_cast<void*>(self));
 
-    Log("act[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X -> 装载",
+    // ★ 原版 0x73A768 做的这一步：不写它，放出时会按乘客自己的旧坐标吐回去
+    *reinterpret_cast<void**>(self + kTransporter) = reinterpret_cast<void*>(tgt);
+
+    Log("act[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X -> 装载(已写 Transporter)",
         src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells, (unsigned)tgt);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// hook 1：0x4D9427 —— call 0x70D8F0（空闲分支，无进入目标）
+// hook 1：0x4D9427 —— call 0x70D8F0（空闲分支）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 {
@@ -343,18 +344,18 @@ EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 
     if (link) {
         if (self && TryBoard(self, "link", true, link)) return kJumpTail;
-        R->EAX(link);          // 后面 0x4D92B4 的 push eax 要用 link
+        R->EAX(link);
         return kLinkBranch;
     }
 
-    // 无 link：补写被覆盖的 `mov ecx,[esi+0x218]`，然后接回 0x4D92A5
     if (self && Readable(reinterpret_cast<void*>(self + kSelfTypeOff), 4))
         R->ECX(*reinterpret_cast<uint32_t*>(self + kSelfTypeOff));
     return kNoLinkBranch;
 }
 
 // ---------------------------------------------------------------------------
-// hook 3：0x4D92ED —— mov eax,[esi+0x5a4]（6 字节，到 0x4D92F3）
+// hook 3：0x4D92ED —— mov eax,[esi+0x5a4]（6 字节）
+//   verboseWalk=false：它只是 link 分支的后续步骤，超限不再重复记一行
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 {
@@ -366,18 +367,18 @@ EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
     if (self && Readable(reinterpret_cast<void*>(self + kDestB), 4))
         dest = *reinterpret_cast<uint32_t*>(self + kDestB);
 
-    R->EAX(dest); // 重做被覆盖的 `mov eax,[esi+0x5a4]`
+    R->EAX(dest);
 
-    if (self && TryBoard(self, "enter", true, 0)) return kJumpTail;
+    if (self && TryBoard(self, "enter", false, 0)) return kJumpTail;
 
-    R->EAX(dest); // TryBoard 内调用过函数，恢复 EAX 供 0x4D92F3 的 test 使用
+    R->EAX(dest);
     return kEnterAllowed;
 }
 
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v28 dll attached");
+        RawLog("load: BoardingDistance v29 dll attached");
     }
     return TRUE;
 }
