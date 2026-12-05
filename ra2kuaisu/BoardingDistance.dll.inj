@@ -1,15 +1,23 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v21）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v22）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  4D9427 = FootClass::Mission_Enter 里的 "call 0x70D8F0"（5 字节）。
-;           前面一条是 "mov ecx,esi"，所以 0x70D8F0 是 thiscall，this = ESI。
-;           v6 实测跑通过（enter 计数 1/50 → 8/50）。
+;  ── 挂钩 1：4D9427（5 字节）────────────────────────────────────────────────
+;      mov ecx,esi / call 0x70D8F0
+;      Mission_Enter 里“没有 link”的分支，单选走这条。v6 实测跑通过。
 ;
-;  注意：v13–v19 曾挂 0x73A68F，那条已证伪（该处 ESI 被
-;  `mov esi,[esi+0x30] → call 0x40DD70` 换成了别的对象），不要再用。
+;  ── 挂钩 2：4D92BF（5 字节）────────────────────────────────────────────────
+;      b9  call [edx+0x278]      CanEnter(0xE, link)
+;      bf  83 f8 01              cmp  eax,1
+;      c2  74 29                 je   0x4D92ED
+;      只覆盖 cmp 与 je，不碰 push、不动栈。
+;      这是“有 link”的分支，多选（框选）走这条；v21 只有挂钩 1，
+;      所以多选时引擎压根不经过 hook，仍然走到载具旁边才进。
+;
+;  两个导出函数共用同一套距离判定，任何一处被 Ares 占用都不会全废。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
 4D9427=BoardingDistance_OnMissionEnter,5
+4D92BF=BoardingDistance_OnCanEnterLink,5
