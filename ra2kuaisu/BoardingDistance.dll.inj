@@ -1,21 +1,17 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v16）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v17）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  只保留一处 hook。v15 里 0x73A6E2 那条 jne 装了但从未触发，说明那个地址
-;  已被 Ares 的 hook 占用（Ares 共 1449 个 hook），Syringe 装不进去；而
-;  0x73A68F 一直有效，所以把“容量检查 + CanEnter”这两道也并到这里绕。
+;  73A68F 起 2A(42) 个字节，覆盖原版的“两道门”：
+;     73a68f  mov cx,[eax] / cmp cx,[edi] / jne 0x73A7D2    ← X 格必须相等
+;     73a69b  mov dx,[eax+2] / cmp dx,[edi+2] / jne 0x73A7D2 ← Y 格必须相等
+;     73a6a9  push esi / mov ecx,ebp / call 0x65AD50        ← Contains(链路)
+;     73a6b1  test al,al / je 0x73A7D2
+;  正好停在 0x73A6B9: mov eax,[esi] 的指令起点。
 ;
-;  73A68F 起 2A(42) 个字节，覆盖：
-;      mov cx,[eax] / cmp cx,[edi] / jne 0x73A7D2       ← X 格必须相等
-;      mov dx,[eax+2] / cmp dx,[edi+2] / jne 0x73A7D2   ← Y 格必须相等
-;      push esi / mov ecx,ebp / call 0x65AD50           ← Contains(链路)
-;      test al,al / je 0x73A7D2
-;  正好停在 0x73A6B9: mov eax,[esi]。
-;
-;  回调：格距 = 0 → 原版同格路径（仍真调 Contains）；1..MaxCells → 自查载员
-;  容量后跳 0x73A6E8（允许进入）；超范围 → 0x73A7D2。
+;  只挂这一处。第二处（0x73A6E2 的 jne）在 v15 实测从未触发，说明该地址已被
+;  Ares 的 hook 占用，Syringe 装不进去，故不再使用。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
