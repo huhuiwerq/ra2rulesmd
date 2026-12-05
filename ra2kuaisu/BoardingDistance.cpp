@@ -1,16 +1,32 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v24)
-//  —— 试验方案 B：修改寻路目标坐标，让步兵停在 MaxCells 边界，再触发瞬移
+//  BoardingDistance.cpp  (v25)
+//  —— 多选分支再补一处冗余 hook（0x4D92ED），三处并存
 //  ---------------------------------------------------------------------------
-//  在 v23 的 walk 分支里，不直接返回原版，而是：
-//  1. 计算载具周围 MaxCells 范围内的一个安全坐标（载具坐标 ± MaxCells 格）。
-//  2. 把步兵的 +0x5A0 / +0x5A4（寻路目标坐标）改成这个新坐标。
-//  3. 返回 false，让引擎按新目标继续寻路。
-//  4. 步兵走到边界后，引擎会再次触发 Mission_Enter，此时距离 <= MaxCells，
-//     TryBoard 命中，直接 AddPassenger 瞬移。
+//  已知事实链：
+//    · inj 已确认是两行（4D9427 + 4D929B），v24 的 cpp 也确实导出了
+//      `BoardingDistance_OnLinkFetch`（第 258 行），两边都对得上；
+//    · 但 v24 日志仍是 `act[nolink]` 一堆、`[link]` 一条没有；
+//    · 0x4D929B 覆盖的是 test/jne/mov，执行到就必进回调 —— 零触发只能说明
+//      那一处**没装上**（Ares 占用）。
 //
-//  如果实测发现步兵乱跑或卡住，说明 +0x5A0 / +0x5A4 不是寻路目标坐标，
-//  需要换方案 A（Hook FootClass::AI）。
+//  于是 v25 再加一处，挂到 `0x4D92ED`：
+//
+//      4d92b9  call [edx+0x278]        CanEnter(0xE, link)
+//      4d92bf  cmp  eax,1
+//      4d92c2  je   0x4D92ED           ← 只有“允许进入”才落到下面
+//      4d92c4  ...
+//      4d92ed  8b 86 a4 05 00 00  mov eax,[esi+0x5a4]   ← 挂这里（6 字节，到 4D92F3）
+//      4d92f3  85 c0              test eax,eax
+//
+//  这条路是“引擎已经判定可以上车”的必经点，多选时只要 CanEnter 返回 1 就会
+//  经过，比 0x4D929B 更靠近结果。三处并存，任何一处被 Ares 占掉，其余仍能接管。
+//
+//  日志用来源前缀区分：`[nolink]`（0x4D9427）/ `[link]`（0x4D929B）/ `[enter]`（0x4D92ED）。
+//
+//  .inj 三行：
+//      4D9427=BoardingDistance_OnMissionEnter,5
+//      4D929B=BoardingDistance_OnLinkFetch,A
+//      4D92ED=BoardingDistance_OnEnterAllowed,6
 // ===========================================================================
 
 #ifndef NOMINMAX
@@ -33,9 +49,13 @@ static constexpr uintptr_t kJumpTail        = 0x004D946C;
 static constexpr uintptr_t kUpdateEnter     = 0x0070D8F0;
 static constexpr uintptr_t kPassengersAdd   = 0x00710670;
 
-static constexpr uintptr_t kLinkBranch      = 0x004D92B2;
-static constexpr uintptr_t kNoLinkBranch    = 0x004D92A5;
+static constexpr uintptr_t kLinkBranch      = 0x004D92B2; // 有 link 分支
+static constexpr uintptr_t kNoLinkBranch    = 0x004D92A5; // 无 link 分支
+static constexpr uintptr_t kEnterAllowed    = 0x004D92F3; // mov eax,[esi+0x5a4] 的下一条
 
+// ---------------------------------------------------------------------------
+// 偏移
+// ---------------------------------------------------------------------------
 static constexpr int kEnterTarget   = 0x500;
 static constexpr int kLocationOff   = 0x9C;
 static constexpr int kLeptonPerCell = 256;
@@ -128,7 +148,7 @@ static void EnsureInit() {
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v24: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
+    Log("init v25: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.DryRun, (int)g_cfg.ClearAfter,
         g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
 }
@@ -168,9 +188,6 @@ static DWORD ResumeWith(REGISTERS* R, bool flag) {
 }
 
 // ---------------------------------------------------------------------------
-// 共用判定：能装就直接装，返回 true 表示“已装载，调用方跳 kJumpTail”
-//   verboseWalk = false 时，超范围不写日志（高频路径用）
-// ---------------------------------------------------------------------------
 static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk)
 {
     if (!g_cfg.Enabled || g_cfg.MaxCells <= 0) return false;
@@ -197,22 +214,9 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk)
     const int dy = dyl / kLeptonPerCell;
 
     if (dx > g_cfg.MaxCells || dy > g_cfg.MaxCells) {
-        // ---- 方案 B：把寻路目标坐标改到载具周围 MaxCells 的边界 ----
-        // 计算目标坐标（在载具坐标的基础上，向步兵方向偏移 MaxCells 格）
-        int targetX = tx;
-        int targetY = ty;
-        if (sx > tx) targetX = tx + g_cfg.MaxCells * kLeptonPerCell;
-        else if (sx < tx) targetX = tx - g_cfg.MaxCells * kLeptonPerCell;
-        if (sy > ty) targetY = ty + g_cfg.MaxCells * kLeptonPerCell;
-        else if (sy < ty) targetY = ty - g_cfg.MaxCells * kLeptonPerCell;
-
-        // 写入步兵的寻路目标坐标（+0x5A0 / +0x5A4）
-        *reinterpret_cast<int*>(self + kDestA) = targetX;
-        *reinterpret_cast<int*>(self + kDestB) = targetY;
-
         if (verboseWalk) {
-            Log("walk[%s]: dx=%d dy=%d (leptons %d/%d) lim=%d -> 改写目标到 (%d,%d)",
-                src, dx, dy, dxl, dyl, g_cfg.MaxCells, targetX, targetY);
+            Log("walk[%s]: dx=%d dy=%d (leptons %d/%d) lim=%d -> 交给原版",
+                src, dx, dy, dxl, dyl, g_cfg.MaxCells);
         }
         return false;
     }
@@ -236,12 +240,11 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk)
 }
 
 // ---------------------------------------------------------------------------
-// hook 1：0x4D9427 —— call 0x70D8F0（无 link 分支，单选走这里）
+// hook 1：0x4D9427 —— call 0x70D8F0（无 link 分支）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 {
     EnsureInit();
-
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
     if (!self) return ResumeWith(R, false);
 
@@ -253,12 +256,11 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 }
 
 // ---------------------------------------------------------------------------
-// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2 / mov ecx,[esi+0x218]（共 10 字节）
+// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2 / mov ecx,[esi+0x218]（10 字节）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 {
     EnsureInit();
-
     const uintptr_t link = static_cast<uintptr_t>(R->EAX());
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
 
@@ -275,9 +277,30 @@ EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 }
 
 // ---------------------------------------------------------------------------
+// hook 3：0x4D92ED —— mov eax,[esi+0x5a4]（6 字节）
+//   CanEnter(0xE) 返回 1、引擎已判定“可以进入”之后才会落到这里
+// ---------------------------------------------------------------------------
+EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
+{
+    EnsureInit();
+    const uintptr_t self = static_cast<uintptr_t>(R->ESI());
+
+    uint32_t dest = 0;
+    if (self && Readable(reinterpret_cast<void*>(self + kDestB), 4))
+        dest = *reinterpret_cast<uint32_t*>(self + kDestB);
+
+    R->EAX(dest); // 重做被覆盖的 `mov eax,[esi+0x5a4]`
+
+    if (self && TryBoard(self, "enter", false)) return kJumpTail;
+
+    R->EAX(dest); // TryBoard 内调用过函数，恢复 EAX 供 0x4D92F3 的 test 使用
+    return kEnterAllowed;
+}
+
+// ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v24 dll attached");
+        RawLog("load: BoardingDistance v25 dll attached");
     }
     return TRUE;
 }
