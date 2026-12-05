@@ -1,19 +1,23 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v14）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v15）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  73A68F 起 2A(42) 个字节，覆盖原版两道门：
+;  ── 挂钩 1：0x73A68F 起 2A(42) 字节 ──────────────────────────────────────
 ;      mov cx,[eax] / cmp cx,[edi] / jne 0x73A7D2       ← X 格必须相等
 ;      mov dx,[eax+2] / cmp dx,[edi+2] / jne 0x73A7D2   ← Y 格必须相等
 ;      push esi / mov ecx,ebp / call 0x65AD50           ← Contains(链路)
-;      test al,al / je 0x73A7D2                         ← 没有链路就跳过
-;  正好停在 0x73A6B9: mov eax,[esi] 的指令起点。
+;      test al,al / je 0x73A7D2
+;  停在 0x73A6B9: mov eax,[esi]。回调按 MaxCells 判格距；dx=dy=0 时仍真调
+;  Contains，与原版一致。
 ;
-;  回调按 MaxCells 判格距：1..MaxCells 直接放行（跳过 Contains），
-;  dx=dy=0 时仍真调一次 Contains，与原版完全一致；放行后容量 / QueryCanEnter /
-;  写 Transporter / 载具侧收人全部交回原版执行。
+;  ── 挂钩 2：0x73A6E2 起 6 字节 ───────────────────────────────────────────
+;      cmp eax,1 / jne 0x73A796     ← CanEnter(0xF,载具) 的结果判定
+;  回调在“非 1 且格距在 MaxCells 内且载员有余量”时改走 0x73A6E8（允许进入），
+;  否则回 0x73A796（原版继续走）。放行后仍跑原版：0x70C610 / 清 0x8C、0xC4 /
+;  0x70DE00 / [载具+0x394] / 写 [乘客+0x11C]，不自塞乘客表。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
 73A68F=BoardingDistance_OnCellCompare,2A
+73A6E2=BoardingDistance_OnCanEnter,6
