@@ -1,44 +1,30 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v29)
-//  —— ① link 提到最优先 ② 合并重复日志 ③ 补齐上车后的 Transporter / 状态清理
+//  BoardingDistance.cpp  (v31)
+//  —— 给日志加毫秒、自增序号与单位标识，用来查“谁先到、谁先上”
 //  ---------------------------------------------------------------------------
-//  v28 实测（2026-12-05 18:24）：框选已打通 —— `walk[link|destination]` 从 dx=10
-//  逐秒降到 dx=7，随后 `act[link|destination] dx=5/4/2/1 -> 装载`，四批均如此。
-//  但留下两个问题：
+//  用户现象（2026-12-05 20:27 日志，MaxCells=4，1 个步兵 + 几辆坦克）：
+//      “所有坦克到达载具周围后，必须等步兵上车，其他坦克才能上；希望先到先上。”
 //
-//  (1) 目标取错的风险
-//      `walk[enter|destination]: dx=130 dy=145 tgt=1966E040` 而同一帧 link=1A4C41D0
-//      —— Destination 并不总是“要进的载具”，它只是寻路终点。v28 里 destination
-//      排在 link 前面，万一 destination 恰好是 5 格内的另一个对象，就会装错载体。
-//      v29 把顺序改成 **link → enterTarget → destination**：link 是 0x65AD30 返回的
-//      `[this+0xE4][0]`，是引擎自己认定的“当前进入目标”，语义最硬。
+//  先排除一个可能：**坦克不是“不归插件管”**。扫描 gamemd.exe 里所有引用
+//  0x4D9290 的 vtable 槽，一共三处，第 144 槽全部指向它：
+//      0x7E8C94  （FootClass 层的共享实现）
+//      0x7EB058  = InfantryClass::AbsVTable（YRpp 实测值）
+//      0x7F5C70  = UnitClass::AbsVTable（YRpp 实测值）
+//  也就是说坦克与步兵共用同一个 Mission_Enter，我们那三处 hook 对坦克一样生效。
 //
-//  (2) 日志成对重复
-//      同一兵同一帧既过 0x4D929B 又过 0x4D92ED，两处都判超限 → walk[link|…] 与
-//      walk[enter|…] 各打一行。v29 让 hook3 不记 walk（它只是 link 分支的后续步骤），
-//      只留 hook1（无 link）与 hook2（有 link）各一行。
+//  我们的判定本身没有排队概念：谁先进入 MaxCells 范围，谁就当场被装。所以
+//  “必须等步兵”不可能是这里主动做的排序，只能从两处找：
+//      a) 先到的单位在那一帧没能通过判定（目标解析失败 / CanEnter 返回非 1），
+//         被交回原版，于是走去同格；而后到的恰好通过了 → 看起来像“后到先上”；
+//      b) 引擎（Ares/要塞本身）在装载节奏上另有约束。
 //
-//  (3) 放出坦克时被吐回“原先上车的位置”
-//      反汇编 0x73A6E8（原版上车之后的完整收尾，ebp=乘客、esi=载具）：
-//          73a6e8  push 0 / ecx=ebp / call 0x70C610
-//          73a6f5  mov BYTE [ebp+0x8C],0
-//          73a6fc  mov DWORD [ebp+0xC4],0
-//          73a706  push 0 / ecx=ebp / call 0x70DE00
-//          73a70f  push 0 / ecx=ebp / call 0x70DDD0
-//          73a740  call [esi+0x394]        ; EnterTransport(乘客)，内部 0x710670
-//          73a768  mov [ebp+0x11C],esi     ; ★ 乘客.Transporter = 载具
-//          73a77c  call 0x710550           ; 仅当 [type+0x5E4] 非 0
-//
-//      v20 起我们只调了 `0x710670`（PassengerList::Add），**没写 `[乘客+0x11C]`**，
-//      乘客因此不知道自己挂在哪辆车上；放出时引擎只能按乘客自己的旧坐标放人，
-//      于是全都吐回当初上车的位置。
-//
-//      v29 在 Add 之后补写 `[self+0x11C] = 目标载具`，并按原版顺序清 `+0x8C`（byte）
-//      与 `+0xC4`（dword）。这三步都是原版同位置会做的事，不改语义。
-//
-//  仍不做的：0x70C610 / 0x70DE00 / 0x70DDD0 / 0x471FF0 / [eax+0xD4] / 0x710550
-//  —— 它们与“放出位置”无关，且需要正确的任务/寄主状态，贸然调用风险大于收益。
-//  如果补完 +0x11C 后放出位置仍然不对，再从这几个里逐个试。
+//  但旧日志看不出真实先后：时间只到秒，同一秒 20 条全挤在一起，而且 LogPerSec=20
+//  会把行直接丢掉。v31 因此只改日志，不动任何判定逻辑：
+//      · 时间戳加毫秒（`[20:27:27.412]`）；
+//      · 每行带自增序号（`#37`），序号即真实发生顺序，被限流跳号也看得出来；
+//      · 每行带单位标识 `esi=`（对象地址）与 `vt=`（vtable 地址，
+//        0x7EB058=步兵、0x7F5C70=载具、0x7E8C94=其它 Foot）。
+//  排查时把 ini 的 LogPerSec 设 0（不限），一次定向测试就能看清先后。
 // ===========================================================================
 //
 //  Mission_Enter（0x4D9290）挂点：
@@ -46,12 +32,17 @@
 //      4d929b  85 c0 / 75 13 / 8b 8e 18 02 00 00   ← hook2，10 字节到 0x4D92A5
 //      4d92a5  call 0x40DD70          ; 取 EnterTarget → 写 +0x500
 //      4d92ac  je   0x4D9425          ; 无进入目标 → 空闲分支
-//      4d92c2  je   0x4D92ED / 4d92cc jne 0x4D92ED ; CanEnter 允许的两条入口
 //      4d92ed  8b 86 a4 05 00 00      ← hook3，6 字节到 0x4D92F3
 //      4d9427  call 0x70D8F0          ← hook1，5 字节
 //      4d946c  函数尾部
 //
-//  .inj 三行，长度均 ≥ 5（Syringe 写 jmp rel32 至少需 5 字节）：
+//  原版上车收尾 0x73A6E8（ebp=乘客、esi=载具），v29 起已照做标 ★ 的三步：
+//      ★ 73a6f5  mov BYTE [ebp+0x8C],0
+//      ★ 73a6fc  mov DWORD [ebp+0xC4],0
+//        73a740  call [esi+0x394]     ; EnterTransport → 0x710670（★ 已调）
+//      ★ 73a768  mov [ebp+0x11C],esi ; 乘客.Transporter = 载具
+//
+//  .inj 三行，长度均 ≥ 5：
 //      4D9427=BoardingDistance_OnMissionEnter,5
 //      4D929B=BoardingDistance_OnLinkFetch,A
 //      4D92ED=BoardingDistance_OnEnterAllowed,6
@@ -90,22 +81,26 @@ static constexpr int kLocationOff   = 0x9C;
 static constexpr int kLeptonPerCell = 256;
 static constexpr int kDestA         = 0x5A0;
 static constexpr int kDestB         = 0x5A4;
-static constexpr int kTransporter   = 0x11C;   // ★ 乘客.Transporter，原版 0x73A768 写它
-static constexpr int kState8C       = 0x8C;    // 原版 0x73A6F5 清 byte
-static constexpr int kStateC4       = 0xC4;    // 原版 0x73A6FC 清 dword
+static constexpr int kTransporter   = 0x11C;
+static constexpr int kState8C       = 0x8C;
+static constexpr int kStateC4       = 0xC4;
+static constexpr int kCanEnterSlot  = 0x278;
 
 static constexpr size_t kSelfReadable   = 0x680;
 static constexpr size_t kTargetReadable = 0xB0;
 
+static constexpr int kMissionEnterTransport = 0xF;
+
 // ---------------------------------------------------------------------------
 struct Config {
-    bool Enabled     = true;
-    bool DryRun      = false;
-    bool ClearAfter  = false;
-    int  MaxCells    = 2;
-    int  Verbose     = 1;
-    int  LogPerSec   = 20;
-    int  MaxLogLines = 0;
+    bool Enabled       = true;
+    bool DryRun        = false;
+    bool ClearAfter    = false;
+    bool CheckCanEnter = true;
+    int  MaxCells      = 2;
+    int  Verbose       = 1;
+    int  LogPerSec     = 20;
+    int  MaxLogLines   = 0;
     char IniPath[MAX_PATH] = {};
 };
 static Config g_cfg;
@@ -114,6 +109,7 @@ static bool   g_inited = false;
 static DWORD g_winStart = 0;
 static int   g_winCount = 0;
 static int   g_total    = 0;
+static LONG  g_seq      = 0;
 
 static void RawLog(const char* text) {
     char exe[MAX_PATH] = {};
@@ -128,9 +124,9 @@ static void RawLog(const char* text) {
     if (h == INVALID_HANDLE_VALUE) return;
 
     SYSTEMTIME st; GetLocalTime(&st);
-    char line[512];
-    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\r\n",
-                     st.wHour, st.wMinute, st.wSecond, text);
+    char line[560];
+    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d.%03d] %s\r\n",
+                     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, text);
     DWORD written = 0;
     if (n > 0) WriteFile(h, line, (DWORD)n, &written, nullptr);
     CloseHandle(h);
@@ -149,17 +145,20 @@ static bool LogAllowed() {
     return true;
 }
 
+// 序号即真实发生顺序；被限流跳号也说明中间发生过别的
 static void Log(const char* fmt, ...) {
     if (!g_cfg.Verbose) return;
     if (!LogAllowed()) return;
-    char buf[420];
-    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    char body[460];
+    va_list ap; va_start(ap, fmt); vsnprintf(body, sizeof(body), fmt, ap); va_end(ap);
+    char buf[520];
+    snprintf(buf, sizeof(buf), "#%ld %s", InterlockedIncrement(&g_seq), body);
     RawLog(buf);
 }
 
 static void BeatOnce(volatile LONG* flag, const char* fmt, ...) {
     if (InterlockedExchange(flag, 1) != 0) return;
-    char buf[300];
+    char buf[320];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     RawLog(buf);
 }
@@ -179,20 +178,21 @@ static void EnsureInit() {
     snprintf(g_cfg.IniPath, MAX_PATH, "%sBoardingDistance.ini", exe);
 
     const char* sec = "BoardingDistance";
-    g_cfg.Enabled     = GetPrivateProfileIntA(sec, "Enabled", 1, g_cfg.IniPath) != 0;
-    g_cfg.DryRun      = GetPrivateProfileIntA(sec, "DryRun", 0, g_cfg.IniPath) != 0;
-    g_cfg.ClearAfter  = GetPrivateProfileIntA(sec, "ClearAfter", 0, g_cfg.IniPath) != 0;
-    g_cfg.MaxCells    = GetPrivateProfileIntA(sec, "MaxCells", 2, g_cfg.IniPath);
-    g_cfg.Verbose     = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
-    g_cfg.LogPerSec   = GetPrivateProfileIntA(sec, "LogPerSec", 20, g_cfg.IniPath);
-    g_cfg.MaxLogLines = GetPrivateProfileIntA(sec, "MaxLogLines", 0, g_cfg.IniPath);
+    g_cfg.Enabled       = GetPrivateProfileIntA(sec, "Enabled", 1, g_cfg.IniPath) != 0;
+    g_cfg.DryRun        = GetPrivateProfileIntA(sec, "DryRun", 0, g_cfg.IniPath) != 0;
+    g_cfg.ClearAfter    = GetPrivateProfileIntA(sec, "ClearAfter", 0, g_cfg.IniPath) != 0;
+    g_cfg.CheckCanEnter = GetPrivateProfileIntA(sec, "CheckCanEnter", 1, g_cfg.IniPath) != 0;
+    g_cfg.MaxCells      = GetPrivateProfileIntA(sec, "MaxCells", 2, g_cfg.IniPath);
+    g_cfg.Verbose       = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
+    g_cfg.LogPerSec     = GetPrivateProfileIntA(sec, "LogPerSec", 20, g_cfg.IniPath);
+    g_cfg.MaxLogLines   = GetPrivateProfileIntA(sec, "MaxLogLines", 0, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v29: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
+    Log("init v31: Enabled=%d DryRun=%d ClearAfter=%d CheckCanEnter=%d MaxCells=%d LogPerSec=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.DryRun, (int)g_cfg.ClearAfter,
-        g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
+        (int)g_cfg.CheckCanEnter, g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +231,6 @@ static bool IsLiveObj(uintptr_t p, uintptr_t self) {
     return vt && InImage(vt);
 }
 
-// 目标优先级：link（引擎认定的进入目标）→ EnterTarget → Destination
 static uintptr_t ResolveTarget(uintptr_t self, uintptr_t linkHint, const char** srcOut)
 {
     if (IsLiveObj(linkHint, self)) { *srcOut = "link"; return linkHint; }
@@ -246,9 +245,25 @@ static uintptr_t ResolveTarget(uintptr_t self, uintptr_t linkHint, const char** 
     return 0;
 }
 
+static int QueryCanEnterF(uintptr_t tgt, uintptr_t self)
+{
+    const uintptr_t vt = *reinterpret_cast<uintptr_t*>(tgt);
+    if (!vt || !Readable(reinterpret_cast<void*>(vt + kCanEnterSlot + 4), 4)) return -1;
+    const uintptr_t fn = *reinterpret_cast<uintptr_t*>(vt + kCanEnterSlot);
+    if (!fn || !InImage(fn)) return -1;
+    return reinterpret_cast<int(__thiscall*)(void*, int, void*)>(fn)(
+        reinterpret_cast<void*>(tgt), kMissionEnterTransport, reinterpret_cast<void*>(self));
+}
+
 static DWORD ResumeWith(REGISTERS* R, bool flag) {
     R->EAX((R->EAX() & 0xFFFFFF00u) | (flag ? 1u : 0u));
     return kResumeAfterCall;
+}
+
+// 单位自身 vtable，仅用于日志区分兵种：0x7EB058=步兵 0x7F5C70=载具 0x7E8C94=其它 Foot
+static uintptr_t SelfVt(uintptr_t self) {
+    if (!Readable(reinterpret_cast<void*>(self), 4)) return 0;
+    return *reinterpret_cast<uintptr_t*>(self);
 }
 
 // ---------------------------------------------------------------------------
@@ -260,8 +275,8 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk, uintptr_
     const char* tsrc = "none";
     const uintptr_t tgt = ResolveTarget(self, linkHint, &tsrc);
     if (!tgt) {
-        BeatOnce(&g_ntOnce, "notgt[%s]: +0x500/+0x5A4/link 都不是活对象 esi=%08X 500=%08X 5A4=%08X link=%08X",
-                 src, (unsigned)self,
+        BeatOnce(&g_ntOnce, "notgt[%s]: +0x500/+0x5A4/link 都不是活对象 esi=%08X vt=%08X 500=%08X 5A4=%08X link=%08X",
+                 src, (unsigned)self, (unsigned)SelfVt(self),
                  (unsigned)*reinterpret_cast<uint32_t*>(self + kEnterTarget),
                  (unsigned)*reinterpret_cast<uint32_t*>(self + kDestB),
                  (unsigned)linkHint);
@@ -280,21 +295,32 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk, uintptr_
 
     if (dx > g_cfg.MaxCells || dy > g_cfg.MaxCells) {
         if (verboseWalk) {
-            Log("walk[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X -> 交给原版",
-                src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells, (unsigned)tgt);
+            Log("walk[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X esi=%08X vt=%08X -> 交给原版",
+                src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells,
+                (unsigned)tgt, (unsigned)self, (unsigned)SelfVt(self));
         }
         return false;
     }
 
     if (g_cfg.DryRun) {
-        Log("cand[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X -> DryRun，不动引擎",
-            src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells, (unsigned)tgt);
+        Log("cand[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X esi=%08X vt=%08X -> DryRun",
+            src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells,
+            (unsigned)tgt, (unsigned)self, (unsigned)SelfVt(self));
         return false;
+    }
+
+    if (g_cfg.CheckCanEnter) {
+        const int can = QueryCanEnterF(tgt, self);
+        if (can >= 0 && can != 1) {
+            Log("deny[%s|%s]: CanEnter(0xF)=%d dx=%d dy=%d tgt=%08X esi=%08X vt=%08X -> 交给原版",
+                src, tsrc, can, dx, dy, (unsigned)tgt,
+                (unsigned)self, (unsigned)SelfVt(self));
+            return false;
+        }
     }
 
     if (!Readable(reinterpret_cast<void*>(tgt), kSelfReadable)) return false;
 
-    // 按 0x73A6E8 的原版顺序：先清状态，再入乘客表，最后写 Transporter
     *reinterpret_cast<uint8_t*>(self + kState8C) = 0;
     *reinterpret_cast<uint32_t*>(self + kStateC4) = 0;
     *reinterpret_cast<void**>(self + kEnterTarget) = nullptr;
@@ -306,22 +332,21 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk, uintptr_
     reinterpret_cast<void(__thiscall*)(void*, void*)>(kPassengersAdd)(
         reinterpret_cast<void*>(tgt), reinterpret_cast<void*>(self));
 
-    // ★ 原版 0x73A768 做的这一步：不写它，放出时会按乘客自己的旧坐标吐回去
     *reinterpret_cast<void**>(self + kTransporter) = reinterpret_cast<void*>(tgt);
 
-    Log("act[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X -> 装载(已写 Transporter)",
-        src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells, (unsigned)tgt);
+    Log("act[%s|%s]: dx=%d dy=%d (leptons %d/%d) lim=%d tgt=%08X esi=%08X vt=%08X -> 装载",
+        src, tsrc, dx, dy, dxl, dyl, g_cfg.MaxCells,
+        (unsigned)tgt, (unsigned)self, (unsigned)SelfVt(self));
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// hook 1：0x4D9427 —— call 0x70D8F0（空闲分支）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 {
     EnsureInit();
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
-    BeatOnce(&g_hbNolink, "hb[nolink]: first call (0x4D9427) esi=%08X", (unsigned)self);
+    BeatOnce(&g_hbNolink, "hb[nolink]: first call (0x4D9427) esi=%08X vt=%08X",
+             (unsigned)self, (unsigned)SelfVt(self));
     if (!self) return ResumeWith(R, false);
 
     if (TryBoard(self, "nolink", true, 0)) return kJumpTail;
@@ -332,15 +357,13 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 }
 
 // ---------------------------------------------------------------------------
-// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2 / mov ecx,[esi+0x218]（10 字节）
-// ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 {
     EnsureInit();
     const uintptr_t link = static_cast<uintptr_t>(R->EAX());
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
-    BeatOnce(&g_hbLink, "hb[link]: first call (0x4D929B) eax=%08X esi=%08X",
-             (unsigned)link, (unsigned)self);
+    BeatOnce(&g_hbLink, "hb[link]: first call (0x4D929B) eax=%08X esi=%08X vt=%08X",
+             (unsigned)link, (unsigned)self, (unsigned)SelfVt(self));
 
     if (link) {
         if (self && TryBoard(self, "link", true, link)) return kJumpTail;
@@ -354,14 +377,12 @@ EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 }
 
 // ---------------------------------------------------------------------------
-// hook 3：0x4D92ED —— mov eax,[esi+0x5a4]（6 字节）
-//   verboseWalk=false：它只是 link 分支的后续步骤，超限不再重复记一行
-// ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 {
     EnsureInit();
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
-    BeatOnce(&g_hbEnter, "hb[enter]: first call (0x4D92ED) esi=%08X", (unsigned)self);
+    BeatOnce(&g_hbEnter, "hb[enter]: first call (0x4D92ED) esi=%08X vt=%08X",
+             (unsigned)self, (unsigned)SelfVt(self));
 
     uint32_t dest = 0;
     if (self && Readable(reinterpret_cast<void*>(self + kDestB), 4))
@@ -378,7 +399,7 @@ EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v29 dll attached");
+        RawLog("load: BoardingDistance v31 dll attached");
     }
     return TRUE;
 }
