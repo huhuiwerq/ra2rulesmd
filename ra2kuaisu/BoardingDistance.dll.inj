@@ -1,18 +1,15 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v17）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v21）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  73A68F 起 2A(42) 个字节，覆盖原版的“两道门”：
-;     73a68f  mov cx,[eax] / cmp cx,[edi] / jne 0x73A7D2    ← X 格必须相等
-;     73a69b  mov dx,[eax+2] / cmp dx,[edi+2] / jne 0x73A7D2 ← Y 格必须相等
-;     73a6a9  push esi / mov ecx,ebp / call 0x65AD50        ← Contains(链路)
-;     73a6b1  test al,al / je 0x73A7D2
-;  正好停在 0x73A6B9: mov eax,[esi] 的指令起点。
+;  4D9427 = FootClass::Mission_Enter 里的 "call 0x70D8F0"（5 字节）。
+;           前面一条是 "mov ecx,esi"，所以 0x70D8F0 是 thiscall，this = ESI。
+;           v6 实测跑通过（enter 计数 1/50 → 8/50）。
 ;
-;  只挂这一处。第二处（0x73A6E2 的 jne）在 v15 实测从未触发，说明该地址已被
-;  Ares 的 hook 占用，Syringe 装不进去，故不再使用。
+;  注意：v13–v19 曾挂 0x73A68F，那条已证伪（该处 ESI 被
+;  `mov esi,[esi+0x30] → call 0x40DD70` 换成了别的对象），不要再用。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
-73A68F=BoardingDistance_OnCellCompare,2A
+4D9427=BoardingDistance_OnMissionEnter,5
