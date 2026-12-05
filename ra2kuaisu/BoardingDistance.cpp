@@ -1,26 +1,32 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v26)
-//  —— 把 0x4D929B 的覆盖缩到 4 字节，并给三处 hook 各加一条“首调用心跳”
+//  BoardingDistance.cpp  (v27)
+//  —— 修 v26 的挂点长度错误：Syringe 写 hook 至少要 5 字节
 //  ---------------------------------------------------------------------------
-//  v25 实测（2026-12-05 15:25，MaxCells=5）留下的问题：
-//      act[nolink] 有 5 条（dx=2/dy=2、dx=0/dy=2、dx=2/dy=0，全部装载成功）
-//      act[link]   0 条
-//      act[enter]  0 条
-//  但这份日志**不足以判定 [link]/[enter] 没装上**，因为：
-//      · link==0 时 OnLinkFetch 走 kNoLinkBranch，本来就不打日志；
-//      · link!=0 时 TryBoard 传的是 verboseWalk=false，超限也不打日志。
-//  两个新 hook 都是“静默”的，零日志既可能是没装上，也可能是装上了但每次都超限。
+//  v26 实测（2026-12-05 16:12，MaxCells=5）：
+//      hb[nolink]: first call (0x4D9427) esi=19FEFDD0     ← 第一处正常
+//      hb[link]   一条没有
+//      hb[enter]  一条没有
+//  而 0x4D929B 是**必经点**：0x4D9296 的 call 返回后就执行 test eax,eax，
+//  执行顺序还在 0x4D9427 之前。所以 hb[nolink] 出现了、hb[link] 没有，
+//  只能是那一处 hook 压根没装上。
 //
-//  v26 的改动只针对“看得见”这件事，不改判定逻辑：
-//    1. 三处回调各写一条**首调用心跳**（`hb[...]`，绕过限流、每次进程只写一次）。
-//       下次实测只要看到 hb 行，就证明这处 hook 确实装上了、且被引擎调用过。
-//    2. 0x4D929B 的覆盖从 10 字节缩到 **4 字节**（test + jne），不再吞掉
-//       `mov ecx,[esi+0x218]`；无 link 时直接跳 0x4D929F 交回原版执行那条 mov，
-//       回调因此不需要再自己补写 ECX。长度 4 在十进制/十六进制下同值，无歧义。
-//    3. link 路径的 TryBoard 改为 verboseWalk=true，超限也记一行 `walk[link]`，
-//       这样能直接看到多选时引擎给的格距到底是多少。
+//  原因在我自己身上：v26 把第二行长度从 A（10 字节）改成了 4。
+//  Syringe 装 hook 的做法是在目标处写一条 `jmp rel32`，需要 5 个字节；
+//  覆盖长度不足 5 时它无法写入跳转，这一行会被直接跳过（且不报错）。
+//  第一行是 5、第三行是 6，都过得了这一关 —— 这也解释了为什么只有第二行是哑的。
 //
-//  ---------------------------------------------------------------------------
+//  v25 用 10 字节时也是零日志，但那时是**静默分支**造成的（link==0 走 kNoLinkBranch
+//  不打日志、link!=0 超限也不打日志），两件事不是一回事，v26 才把它们分开。
+//
+//  v27 = v26 的心跳 + v25 的 10 字节覆盖：
+//      · 第二行长度回到 A；
+//      · 覆盖 test/jne/mov 三条（到 0x4D92A5），无 link 时跳到 0x4D92A5，
+//        因为那条 `mov ecx,[esi+0x218]` 已被覆盖，必须由回调自己补写 ECX；
+//      · 三条心跳保留，下次能直接看到 hb[link] 是否出现。
+//
+//  铁律：.inj 里每行的长度既不能小于 5，也必须正好落在指令边界上。
+// ===========================================================================
+//
 //  Mission_Enter（0x4D9290）实际指令与三个挂点：
 //
 //      4d9290  push ecx
@@ -28,9 +34,9 @@
 //      4d9292  mov  esi,ecx
 //      4d9294  push 0x0
 //      4d9296  call 0x65AD30          ; 取 link（[this+0xE4] 数组第 0 项）
-//      4d929b  85 c0        test eax,eax      ← hook2 覆盖 4 字节，到 0x4D929F
+//      4d929b  85 c0        test eax,eax      ← hook2 覆盖 10 字节，到 0x4D92A5
 //      4d929d  75 13        jne  0x4D92B2     （有 link 分支）
-//      4d929f  8b 8e 18 02 00 00  mov ecx,[esi+0x218]   ← 不覆盖，交回原版
+//      4d929f  8b 8e 18 02 00 00  mov ecx,[esi+0x218]  （被覆盖，回调补写）
 //      4d92a5  call 0x40DD70          ; 取 EnterTarget
 //      4d92aa  test eax,eax
 //      4d92ac  je   0x4D9425          ; 无进入目标 → 空闲分支
@@ -49,15 +55,12 @@
 //      4d92ed  8b 86 a4 05 00 00  mov eax,[esi+0x5a4]  ← hook3 覆盖 6 字节，到 0x4D92F3
 //      4d92f3  85 c0        test eax,eax
 //      ...
-//      4d9425  ...（空闲分支，hook1 在其中的 0x4D9427 处 call 0x70D8F0）
+//      4d9425  ...（空闲分支，其中的 0x4D9427 处 call 0x70D8F0）
 //      4d946c  ...（函数尾部）
 //
-//  注意 0x4D92ED 有**两个**入口（0x4D92C2 / 0x4D92CC），v25 注释里只说了一个，
-//  实际到达条件比原先写的宽。
-//
-//  .inj 必须三行、且长度与本文完全一致（第二行是 4，不再是 A）：
+//  .inj 三行（长度均为字节数、且都 ≥ 5）：
 //      4D9427=BoardingDistance_OnMissionEnter,5
-//      4D929B=BoardingDistance_OnLinkFetch,4
+//      4D929B=BoardingDistance_OnLinkFetch,A
 //      4D92ED=BoardingDistance_OnEnterAllowed,6
 // ===========================================================================
 
@@ -82,13 +85,14 @@ static constexpr uintptr_t kUpdateEnter     = 0x0070D8F0;
 static constexpr uintptr_t kPassengersAdd   = 0x00710670;
 
 static constexpr uintptr_t kLinkBranch      = 0x004D92B2; // 有 link 分支
-static constexpr uintptr_t kNoLinkBranch    = 0x004D929F; // 无 link：交回原版执行 mov ecx,[esi+0x218]
+static constexpr uintptr_t kNoLinkBranch    = 0x004D92A5; // 无 link：mov ecx,[esi+0x218] 由回调补写后跳这里
 static constexpr uintptr_t kEnterAllowed    = 0x004D92F3; // mov eax,[esi+0x5a4] 的下一条
 
 // ---------------------------------------------------------------------------
 // 偏移
 // ---------------------------------------------------------------------------
 static constexpr int kEnterTarget   = 0x500;
+static constexpr int kSelfTypeOff   = 0x218;
 static constexpr int kLocationOff   = 0x9C;
 static constexpr int kLeptonPerCell = 256;
 static constexpr int kDestA         = 0x5A0;
@@ -190,7 +194,7 @@ static void EnsureInit() {
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v26: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
+    Log("init v27: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.DryRun, (int)g_cfg.ClearAfter,
         g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
 }
@@ -299,9 +303,9 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 }
 
 // ---------------------------------------------------------------------------
-// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2（4 字节，到 0x4D929F）
+// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2 / mov ecx,[esi+0x218]（10 字节，到 0x4D92A5）
 //   EAX = link（0x65AD30 的返回值）
-//   link != 0 → 本插件判定；否则跳 0x4D929F 交回原版（那条 mov ecx,[esi+0x218] 未被覆盖）
+//   link != 0 → 本插件判定；否则补写 ECX（那条 mov 已被覆盖）后跳 0x4D92A5
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 {
@@ -316,6 +320,10 @@ EXPORT_FUNC(BoardingDistance_OnLinkFetch)
         R->EAX(link);          // 后面 0x4D92B4 的 push eax 要用 link
         return kLinkBranch;
     }
+
+    // 无 link：补写被覆盖的 `mov ecx,[esi+0x218]`，然后接回 0x4D92A5
+    if (self && Readable(reinterpret_cast<void*>(self + kSelfTypeOff), 4))
+        R->ECX(*reinterpret_cast<uint32_t*>(self + kSelfTypeOff));
     return kNoLinkBranch;
 }
 
@@ -344,7 +352,7 @@ EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v26 dll attached");
+        RawLog("load: BoardingDistance v27 dll attached");
     }
     return TRUE;
 }
