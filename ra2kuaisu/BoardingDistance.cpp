@@ -1,26 +1,30 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v18)
-//  —— 诊断可见性修复版（功能逻辑同 v17，补掉全部静默返回）
+//  BoardingDistance.cpp  (v19)
 //  ---------------------------------------------------------------------------
-//  v17 实测（MaxCells=4，10:57–10:58）：日志里 5 条全是 `same: dx=0`，
-//  一条 `force:` / `deny:` 都没有。而 v14 在同样的 hook 上确实打出过
-//  `near: dx=3 dy=1`，说明 1–4 格的情形**是会走到回调的**，只是被 v17 里
-//  那几个“静默 return”拦掉了 —— 这些点一行日志都不打，等于把证据吞了。
+//  v18 的日志终于把问题钉死了：
 //
-//  最可疑的一处是容量检查：v17 用 `[载具+0x218]` 当 TechnoType 指针，再读
-//  `[type+0x5E0]`。原版这段其实是 `mov eax,[esi] / call [eax+0x84]` 走虚函数
-//  取类型（0x73A6B9–0x73A6C3），也就是说 0x218 只是我早先的推断，未必对。
-//  一旦它不是类型指针，`Readable(type+0x5E4)` 就失败 → 静默跳过，症状与日志
-//  完全吻合。
+//      range: dx=3 dy=1 lim=4 p=1791AAA8 t=178A76F0
+//      deny: dx=3 dy=1 载员上限 0 <= 0 -> 原版跳过
 //
-//  v18 两处改动：
-//    1. 取类型改用引擎自己的做法：读 vtable → 调 [vtable+0x84]（GetType），
-//       并先用 MEM_IMAGE 校验该虚函数地址确实在模块映像内，避免踩垃圾 vtable。
-//    2. **每一个**提前 return 都带一条原因日志（chk: / deny: / force:），
-//       并在距离进入范围时先打一条 `range:`，确保“为什么没进 force 分支”
-//       在日志里必有痕迹。
+//  也就是说 `[type+0x5E0]` 读出来是 0。**这个偏移是我猜的，猜错了。**
+//  真正的载员上限在 `[type+0x564]` —— 依据是原版 EnterTransport：
 //
-//  落点语义严格沿用 v17（已按评审整改）：
+//      71068f  call [eax+0x84]              GetType
+//      710695  cmp  DWORD PTR [eax+0x564],0xffffffff
+//      71069c  je   0x7106d5                ← 0xFFFFFFFF 表示“这车不能载人”
+//      7106c8  mov  ecx,[eax+0x564]
+//      7106d0  call 0x750e20
+//
+//  拿 `-1` 当“不能载人”的哨兵值，这是载员相关字段的典型写法，0x5E0 则不是
+//  （它恰好为 0，于是我们把每一辆能载人的车都判成了“不载人”）。
+//
+//  v19 改动：
+//    · 载员上限改读 `[type+0x564]`，`<= 0` 视为不能载人（与原版哨兵一致）
+//    · 日志同时打印 `m564` 与 `m5E0` 两个值，以及载具的 WhatAmI，
+//      万一 0x564 也不对，一眼就能看出来
+//    · 其余落点语义与 v18 完全一致（满载 → 0x73A796，上限不可用 → 0x73A7D2）
+//
+//  落点映射（不变）：
 //    ┌────────────────────────────────┬───────────────┬──────────────────────────────┐
 //    │ 情况                            │ 落点           │ 依据                          │
 //    ├────────────────────────────────┼───────────────┼──────────────────────────────┤
@@ -33,9 +37,8 @@
 //    └────────────────────────────────┴───────────────┴──────────────────────────────┘
 //
 //  【ForceEnter=1 的副作用】格距 > 0 时跳过原版那次 CanEnter(0xF, 载具) 调用，
-//  于是「载具类型能否装该兵种」「Ares 在 CanEnter 上追加的条件」「CanEnter
-//  内部其它检查」都不再由引擎裁决。仍有效的约束：格距、载具存在性、
-//  载员上限、当前载人数。若发现不该上的车也能上，把 ForceEnter 设为 0。
+//  「载具类型能否装该兵种」「Ares 在 CanEnter 上追加的条件」「CanEnter 内部
+//  其它检查」不再由引擎裁决。仍有效：格距、载具存在性、载员上限、当前载人数。
 //
 //  .inj 不变： 73A68F=BoardingDistance_OnCellCompare,2A
 // ===========================================================================
@@ -62,14 +65,16 @@ static constexpr uintptr_t kCanEnterFail = 0x0073A796;
 static constexpr uintptr_t kCellCmpSkip  = 0x0073A7D2;
 static constexpr uintptr_t kContainsFn   = 0x0065AD50;
 static constexpr int       kGetTypeSlot  = 0x84;   // vtable+0x84 → GetType()
+static constexpr int       kWhatAmISlot  = 0x184;  // vtable+0x184 → WhatAmI()
 
 // ---------------------------------------------------------------------------
 // 偏移
 // ---------------------------------------------------------------------------
 static constexpr int kLocationOff   = 0x9C;
 static constexpr int kLeptonPerCell = 256;
-static constexpr int kMaxPassOff    = 0x5E0;
-static constexpr int kPassCountOff  = 0x114;
+static constexpr int kMaxPassOff    = 0x564;  // TechnoTypeClass::MaxPassengers（-1 = 不载人）
+static constexpr int kAlt5E0Off     = 0x5E0;  // 仅用于日志，对照 v18 的错误偏移
+static constexpr int kPassCountOff  = 0x114;  // PassengerList 计数
 static constexpr int kLinkCountOff  = 0xE8;
 
 // ---------------------------------------------------------------------------
@@ -152,13 +157,11 @@ static void EnsureInit() {
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v18: Enabled=%d ForceEnter=%d MaxCells=%d LogPerSec=%d MaxLogLines=%d ini=%s",
+    Log("init v19: Enabled=%d ForceEnter=%d MaxCells=%d LogPerSec=%d MaxLogLines=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.ForceEnter, g_cfg.MaxCells,
         g_cfg.LogPerSec, g_cfg.MaxLogLines, g_cfg.IniPath);
 }
 
-// ---------------------------------------------------------------------------
-// 可读性（跨 region 逐段确认）与映像校验
 // ---------------------------------------------------------------------------
 static bool Readable(const void* p, size_t bytes) {
     if (!p || bytes == 0) return false;
@@ -188,19 +191,18 @@ static bool InImage(uintptr_t p) {
     return mbi.Type == MEM_IMAGE;
 }
 
-// 用引擎自己的方式取类型：读 vtable → 校验函数地址在映像内 → 调 [vtable+0x84]
-static uintptr_t GetTypeViaVtable(uintptr_t obj) {
+// vtable 虚调用：先确认槽位里的函数地址确实在模块映像内，再调
+static uintptr_t CallSlot(uintptr_t obj, int slot) {
     if (!Readable(reinterpret_cast<void*>(obj), 4)) return 0;
     const uintptr_t vt = *reinterpret_cast<uintptr_t*>(obj);
-    if (!Readable(reinterpret_cast<void*>(vt + kGetTypeSlot), 4)) return 0;
-    const uintptr_t fn = *reinterpret_cast<uintptr_t*>(vt + kGetTypeSlot);
+    if (!Readable(reinterpret_cast<void*>(vt + slot), 4)) return 0;
+    const uintptr_t fn = *reinterpret_cast<uintptr_t*>(vt + slot);
     if (!InImage(fn)) return 0;
     return reinterpret_cast<uintptr_t(__thiscall*)(void*)>(fn)(reinterpret_cast<void*>(obj));
 }
 
 // ---------------------------------------------------------------------------
 // hook：0x73A68F 起 42 字节
-//   EAX = 乘客格坐标指针，EDI = 载具格坐标指针，EBP = 乘客，ESI = 载具
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnCellCompare)
 {
@@ -244,9 +246,6 @@ EXPORT_FUNC(BoardingDistance_OnCellCompare)
         return has ? kCellCmpCont : kCellCmpSkip;
     }
 
-    Log("range: dx=%d dy=%d lim=%d p=%08X t=%08X", dx, dy, g_cfg.MaxCells,
-        (unsigned)passenger, (unsigned)target);
-
     if (!g_cfg.ForceEnter) {
         Log("near: dx=%d dy=%d (ForceEnter=0，不强制)", dx, dy);
         return kCellCmpCont;
@@ -257,23 +256,27 @@ EXPORT_FUNC(BoardingDistance_OnCellCompare)
         return kCellCmpSkip;
     }
 
-    const uintptr_t typePtr = GetTypeViaVtable(target);
+    const uintptr_t typePtr = CallSlot(target, kGetTypeSlot);
     if (!typePtr || !Readable(reinterpret_cast<void*>(typePtr), kMaxPassOff + 4)) {
         Log("chk: type invalid t=%08X type=%08X", (unsigned)target, (unsigned)typePtr);
         return kCellCmpSkip;
     }
 
-    const int maxPass = *reinterpret_cast<int*>(typePtr + kMaxPassOff);
-    const int curPass = *reinterpret_cast<int*>(target + kPassCountOff);
+    const int maxPass  = *reinterpret_cast<int*>(typePtr + kMaxPassOff);
+    const int alt5E0   = *reinterpret_cast<int*>(typePtr + kAlt5E0Off);
+    const uintptr_t what = CallSlot(target, kWhatAmISlot);
+    const int curPass  = *reinterpret_cast<int*>(target + kPassCountOff);
+
+    Log("range: dx=%d dy=%d lim=%d what=%u m564=%d m5E0=%d cur=%d p=%08X t=%08X",
+        dx, dy, g_cfg.MaxCells, (unsigned)what, maxPass, alt5E0, curPass,
+        (unsigned)passenger, (unsigned)target);
 
     if (maxPass <= 0) {
-        // 原版 0x73A6C9 test / 0x73A6CB jle 0x73A7D2
-        Log("deny: dx=%d dy=%d 载员上限 %d <= 0 -> 原版跳过", dx, dy, maxPass);
+        Log("deny: dx=%d dy=%d 载员上限 m564=%d -> 原版跳过", dx, dy, maxPass);
         return kCellCmpSkip;
     }
 
     if (curPass >= maxPass) {
-        // 原版满载由 CanEnter 返非 1 → 0x73A6E2 jne 0x73A796（继续走，不是放弃）
         Log("deny: dx=%d dy=%d 容量 %d/%d 已满 -> 继续走", dx, dy, curPass, maxPass);
         return kCanEnterFail;
     }
@@ -285,7 +288,7 @@ EXPORT_FUNC(BoardingDistance_OnCellCompare)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v18 dll attached");
+        RawLog("load: BoardingDistance v19 dll attached");
     }
     return TRUE;
 }
