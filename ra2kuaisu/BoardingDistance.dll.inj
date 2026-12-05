@@ -1,14 +1,15 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v10）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v13）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  4D9427 = FootClass::Mission_Enter 里的 "call 0x70D8F0"（5 字节）。
-;           这条 call 前面一条是 "mov ecx,esi"，所以 0x70D8F0 是
-;           thiscall，this = ESI，无栈参数。
-;
-;  v7/v8 曾移到 0x4D9296，v9 已回到这里；v10 沿用此挂点。
+;  73A68F 起 1A(26) 个字节，是原版“能否上车”的真正判定：
+;      mov  cx,[eax] / cmp cx,[edi] / jne 0x73A7D2     ← X 格必须相等
+;      mov  dx,[eax+2] / cmp dx,[edi+2] / jne 0x73A7D2 ← Y 格必须相等
+;  覆盖到 0x73A6A9（push esi）为止，26 字节正好落在指令边界上。
+;  回调里按 MaxCells 放宽这个“必须同格”，后面的 Contains / 容量 /
+;  QueryCanEnter / 写 Transporter 全部交回原版执行。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
-4D9427=BoardingDistance_OnMissionEnter,5
+73A68F=BoardingDistance_OnCellCompare,1A
