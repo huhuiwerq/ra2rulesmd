@@ -1,31 +1,63 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v25)
-//  —— 多选分支再补一处冗余 hook（0x4D92ED），三处并存
+//  BoardingDistance.cpp  (v26)
+//  —— 把 0x4D929B 的覆盖缩到 4 字节，并给三处 hook 各加一条“首调用心跳”
 //  ---------------------------------------------------------------------------
-//  已知事实链：
-//    · inj 已确认是两行（4D9427 + 4D929B），v24 的 cpp 也确实导出了
-//      `BoardingDistance_OnLinkFetch`（第 258 行），两边都对得上；
-//    · 但 v24 日志仍是 `act[nolink]` 一堆、`[link]` 一条没有；
-//    · 0x4D929B 覆盖的是 test/jne/mov，执行到就必进回调 —— 零触发只能说明
-//      那一处**没装上**（Ares 占用）。
+//  v25 实测（2026-12-05 15:25，MaxCells=5）留下的问题：
+//      act[nolink] 有 5 条（dx=2/dy=2、dx=0/dy=2、dx=2/dy=0，全部装载成功）
+//      act[link]   0 条
+//      act[enter]  0 条
+//  但这份日志**不足以判定 [link]/[enter] 没装上**，因为：
+//      · link==0 时 OnLinkFetch 走 kNoLinkBranch，本来就不打日志；
+//      · link!=0 时 TryBoard 传的是 verboseWalk=false，超限也不打日志。
+//  两个新 hook 都是“静默”的，零日志既可能是没装上，也可能是装上了但每次都超限。
 //
-//  于是 v25 再加一处，挂到 `0x4D92ED`：
+//  v26 的改动只针对“看得见”这件事，不改判定逻辑：
+//    1. 三处回调各写一条**首调用心跳**（`hb[...]`，绕过限流、每次进程只写一次）。
+//       下次实测只要看到 hb 行，就证明这处 hook 确实装上了、且被引擎调用过。
+//    2. 0x4D929B 的覆盖从 10 字节缩到 **4 字节**（test + jne），不再吞掉
+//       `mov ecx,[esi+0x218]`；无 link 时直接跳 0x4D929F 交回原版执行那条 mov，
+//       回调因此不需要再自己补写 ECX。长度 4 在十进制/十六进制下同值，无歧义。
+//    3. link 路径的 TryBoard 改为 verboseWalk=true，超限也记一行 `walk[link]`，
+//       这样能直接看到多选时引擎给的格距到底是多少。
 //
-//      4d92b9  call [edx+0x278]        CanEnter(0xE, link)
+//  ---------------------------------------------------------------------------
+//  Mission_Enter（0x4D9290）实际指令与三个挂点：
+//
+//      4d9290  push ecx
+//      4d9291  push esi
+//      4d9292  mov  esi,ecx
+//      4d9294  push 0x0
+//      4d9296  call 0x65AD30          ; 取 link（[this+0xE4] 数组第 0 项）
+//      4d929b  85 c0        test eax,eax      ← hook2 覆盖 4 字节，到 0x4D929F
+//      4d929d  75 13        jne  0x4D92B2     （有 link 分支）
+//      4d929f  8b 8e 18 02 00 00  mov ecx,[esi+0x218]   ← 不覆盖，交回原版
+//      4d92a5  call 0x40DD70          ; 取 EnterTarget
+//      4d92aa  test eax,eax
+//      4d92ac  je   0x4D9425          ; 无进入目标 → 空闲分支
+//      4d92b2  mov  edx,[esi]         （有 link 分支起点）
+//      4d92b4  push eax
+//      4d92b5  push 0xe
+//      4d92b7  mov  ecx,esi
+//      4d92b9  call [edx+0x278]       ; CanEnter(0xE, link)
 //      4d92bf  cmp  eax,1
-//      4d92c2  je   0x4D92ED           ← 只有“允许进入”才落到下面
-//      4d92c4  ...
-//      4d92ed  8b 86 a4 05 00 00  mov eax,[esi+0x5a4]   ← 挂这里（6 字节，到 4D92F3）
-//      4d92f3  85 c0              test eax,eax
+//      4d92c2  je   0x4D92ED          ; ← 入口一：CanEnter 返回 1
+//      4d92c4  mov  al,[esi+0x418]
+//      4d92ca  test al,al
+//      4d92cc  jne  0x4D92ED          ; ← 入口二：+0x418 标志非 0
+//      4d92ce  ... call [eax+0x274](3) / call [edx+0x484](0,1) QueueMission
+//      4d92e8  jmp  0x4D946C          （尾部）
+//      4d92ed  8b 86 a4 05 00 00  mov eax,[esi+0x5a4]  ← hook3 覆盖 6 字节，到 0x4D92F3
+//      4d92f3  85 c0        test eax,eax
+//      ...
+//      4d9425  ...（空闲分支，hook1 在其中的 0x4D9427 处 call 0x70D8F0）
+//      4d946c  ...（函数尾部）
 //
-//  这条路是“引擎已经判定可以上车”的必经点，多选时只要 CanEnter 返回 1 就会
-//  经过，比 0x4D929B 更靠近结果。三处并存，任何一处被 Ares 占掉，其余仍能接管。
+//  注意 0x4D92ED 有**两个**入口（0x4D92C2 / 0x4D92CC），v25 注释里只说了一个，
+//  实际到达条件比原先写的宽。
 //
-//  日志用来源前缀区分：`[nolink]`（0x4D9427）/ `[link]`（0x4D929B）/ `[enter]`（0x4D92ED）。
-//
-//  .inj 三行：
+//  .inj 必须三行、且长度与本文完全一致（第二行是 4，不再是 A）：
 //      4D9427=BoardingDistance_OnMissionEnter,5
-//      4D929B=BoardingDistance_OnLinkFetch,A
+//      4D929B=BoardingDistance_OnLinkFetch,4
 //      4D92ED=BoardingDistance_OnEnterAllowed,6
 // ===========================================================================
 
@@ -50,7 +82,7 @@ static constexpr uintptr_t kUpdateEnter     = 0x0070D8F0;
 static constexpr uintptr_t kPassengersAdd   = 0x00710670;
 
 static constexpr uintptr_t kLinkBranch      = 0x004D92B2; // 有 link 分支
-static constexpr uintptr_t kNoLinkBranch    = 0x004D92A5; // 无 link 分支
+static constexpr uintptr_t kNoLinkBranch    = 0x004D929F; // 无 link：交回原版执行 mov ecx,[esi+0x218]
 static constexpr uintptr_t kEnterAllowed    = 0x004D92F3; // mov eax,[esi+0x5a4] 的下一条
 
 // ---------------------------------------------------------------------------
@@ -61,7 +93,6 @@ static constexpr int kLocationOff   = 0x9C;
 static constexpr int kLeptonPerCell = 256;
 static constexpr int kDestA         = 0x5A0;
 static constexpr int kDestB         = 0x5A4;
-static constexpr int kSelfTypeOff   = 0x218;
 
 static constexpr size_t kSelfReadable   = 0x680;
 static constexpr size_t kTargetReadable = 0xB0;
@@ -126,6 +157,17 @@ static void Log(const char* fmt, ...) {
     RawLog(buf);
 }
 
+// 心跳：每次进程对每个 hook 只写一次，绕过限流。用来区分“没装上”和“装上了没走该分支”。
+static void BeatOnce(volatile LONG* flag, const char* fmt, ...) {
+    if (InterlockedExchange(flag, 1) != 0) return;
+    char buf[300];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    RawLog(buf);
+}
+static volatile LONG g_hbNolink = 0;
+static volatile LONG g_hbLink   = 0;
+static volatile LONG g_hbEnter  = 0;
+
 static void EnsureInit() {
     if (g_inited) return;
     g_inited = true;
@@ -148,7 +190,7 @@ static void EnsureInit() {
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v25: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
+    Log("init v26: Enabled=%d DryRun=%d ClearAfter=%d MaxCells=%d LogPerSec=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.DryRun, (int)g_cfg.ClearAfter,
         g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
 }
@@ -240,12 +282,13 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk)
 }
 
 // ---------------------------------------------------------------------------
-// hook 1：0x4D9427 —— call 0x70D8F0（无 link 分支）
+// hook 1：0x4D9427 —— call 0x70D8F0（空闲分支，无进入目标）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 {
     EnsureInit();
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
+    BeatOnce(&g_hbNolink, "hb[nolink]: first call (0x4D9427) esi=%08X", (unsigned)self);
     if (!self) return ResumeWith(R, false);
 
     if (TryBoard(self, "nolink", true)) return kJumpTail;
@@ -256,34 +299,35 @@ EXPORT_FUNC(BoardingDistance_OnMissionEnter)
 }
 
 // ---------------------------------------------------------------------------
-// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2 / mov ecx,[esi+0x218]（10 字节）
+// hook 2：0x4D929B —— test eax,eax / jne 0x4D92B2（4 字节，到 0x4D929F）
+//   EAX = link（0x65AD30 的返回值）
+//   link != 0 → 本插件判定；否则跳 0x4D929F 交回原版（那条 mov ecx,[esi+0x218] 未被覆盖）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnLinkFetch)
 {
     EnsureInit();
     const uintptr_t link = static_cast<uintptr_t>(R->EAX());
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
+    BeatOnce(&g_hbLink, "hb[link]: first call (0x4D929B) eax=%08X esi=%08X",
+             (unsigned)link, (unsigned)self);
 
     if (link) {
-        if (self && TryBoard(self, "link", false)) return kJumpTail;
-        R->EAX(link);
+        if (self && TryBoard(self, "link", true)) return kJumpTail;
+        R->EAX(link);          // 后面 0x4D92B4 的 push eax 要用 link
         return kLinkBranch;
     }
-
-    if (self && Readable(reinterpret_cast<void*>(self + kSelfTypeOff), 4))
-        R->ECX(*reinterpret_cast<uint32_t*>(self + kSelfTypeOff));
-
     return kNoLinkBranch;
 }
 
 // ---------------------------------------------------------------------------
-// hook 3：0x4D92ED —— mov eax,[esi+0x5a4]（6 字节）
-//   CanEnter(0xE) 返回 1、引擎已判定“可以进入”之后才会落到这里
+// hook 3：0x4D92ED —— mov eax,[esi+0x5a4]（6 字节，到 0x4D92F3）
+//   入口有两个：0x4D92C2（CanEnter 返回 1）与 0x4D92CC（+0x418 标志非 0）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 {
     EnsureInit();
     const uintptr_t self = static_cast<uintptr_t>(R->ESI());
+    BeatOnce(&g_hbEnter, "hb[enter]: first call (0x4D92ED) esi=%08X", (unsigned)self);
 
     uint32_t dest = 0;
     if (self && Readable(reinterpret_cast<void*>(self + kDestB), 4))
@@ -291,7 +335,7 @@ EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 
     R->EAX(dest); // 重做被覆盖的 `mov eax,[esi+0x5a4]`
 
-    if (self && TryBoard(self, "enter", false)) return kJumpTail;
+    if (self && TryBoard(self, "enter", true)) return kJumpTail;
 
     R->EAX(dest); // TryBoard 内调用过函数，恢复 EAX 供 0x4D92F3 的 test 使用
     return kEnterAllowed;
@@ -300,7 +344,7 @@ EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v25 dll attached");
+        RawLog("load: BoardingDistance v26 dll attached");
     }
     return TRUE;
 }
