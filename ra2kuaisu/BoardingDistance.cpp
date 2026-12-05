@@ -1,31 +1,41 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v12)
+//  BoardingDistance.cpp  (v13)
 //  ---------------------------------------------------------------------------
-//  两份 syringe 崩溃日志的 EIP：
-//      v9   : 0xC0000005 at 0x25E58A88
-//      v11  : 0xC0000005 at 0x25E4722A
-//  两次都落在 0x25Exxxxx，相隔不到 0x12000，且都不在 gamemd 的映像
-//  （0x400000 - 0x897110）里。这个形状更像是某个被加载模块（Ares.dll）
-//  内部的地址，而不是我们的插件，也不是引擎。
+//  前面十几版都在错的地方打转，这一版换到真正的判定处。
 //
-//  再回头看整条逻辑：0x4D9427 这条路径的入口只有一个 —— 0x4D92AC 的
-//  `je 0x4D9425`，条件是
-//      call 0x65AD30 返回 0   （找不到可进入的 link）
-//      且 0x40DD70 返回 0
-//  也就是说，这是“身上没有进入目标”的空闲分支。真正让步兵上车的是
-//  0x4D92B2 之后的 QueryCanEnter / 0x4D93E8 那条正经流程。
+//  DryRun 已证明：我们不动引擎就不崩 → 崩因就是“自己把乘客塞进乘客表”。
+//  而反汇编 0x73A640 这一段后，原版上车判定的真身露出来了：
 //
-//  我们从 v6 起做的事，是在这条空闲分支里直接调 0x00710670 把人塞进
-//  乘客表 —— 相当于绕过了引擎（以及 Ares 在该处的挂钩）的上车流程。
-//  v6 之所以能显示出装载成功、又出现“要塞放出来被吸回去 / 多次后卡死”，
-//  正是这个绕行留下的脏状态。v9 之后叠加 Ares 内部状态不一致，崩在 Ares
-//  里完全说得通。
+//      73a640: mov  ecx,[esi+0x30]        ; 拿候选目标
+//      73a643: call 0x40dd70              ; 过滤成可进入对象
+//      73a648: mov  esi,eax               ; esi = 目标载具
+//      73a64f: call [eax+0x184]           ; GetMission()
+//      73a655: cmp  eax,0x7               ; 7 = Mission_Enter
+//      73a658: jne  0x73a7d2              ; 不是进入任务 → 跳过
+//      73a666: cmp  esi,ebp / je          ; 目标是自己 → 跳过
+//      73a677: call [edx+0x1b8]           ; 目标格坐标 → edi
+//      73a689: call [edx+0x1b8]           ; 自己格坐标 → eax
+//      73a68f: mov  cx,[eax]              ; ┐
+//      73a692: cmp  cx,[edi]              ; │ X 必须完全相等
+//      73a695: jne  0x73a7d2              ; │ 不等就跳过 —— 这就是“只能同格上车”
+//      73a69b: mov  dx,[eax+2]            ; │
+//      73a69f: cmp  dx,[edi+2]            ; │ Y 必须完全相等
+//      73a6a3: jne  0x73a7d2              ; ┘
+//      73a6a9: call 0x65ad50(esi)         ; Contains(link)
+//      73a6bd: [type+0x5e0] > 0           ; 载员容量
+//      73a6d9: call [edx+0x278](0xf, esi) ; QueryCanEnter
+//      73a768: mov  [ebp+0x11c],esi       ; 乘客.Transporter = 载具
+//      73a740: call [edx+0x394]           ; 载具侧完成上车
 //
-//  v12 不再赌“这样装也行”，改成可开关：
-//      DryRun=1（默认）  只记录，一个字节都不改，行为与原版完全一致
-//      DryRun=0          恢复 v11 的装载动作
-//  先用 DryRun=1 造几次建筑：不崩就说明崩因就是那个装载动作本身；
-//  还崩则与本插件无关，需要从 Ares / mod 那边查。
+//  所以“3 格上车”根本不需要自己装人：只要把 0x73A68F 开始的那 26 个字节
+//  （两处 `cmp` + 两处 `jne`，到 0x73A6A9 的 push esi 为止）替换成
+//  “距离 ≤ MaxCells 就当作同格”，后面的流程（Contains、容量、QueryCanEnter、
+//  写 Transporter、载具侧收人）全部由原版继续跑，Ares 在该处的挂钩也照常触发。
+//
+//  这样：不写任何私有状态、不调 Add、不代劳引擎任何 call。
+//  MaxCells=0 时行为与原版逐位一致。
+//
+//  .inj 同步改为： 73A68F=BoardingDistance_OnCellCompare,1A
 // ===========================================================================
 
 #ifndef NOMINMAX
@@ -41,33 +51,17 @@
 #include <Syringe.h>
 
 // ---------------------------------------------------------------------------
-// 地址（本机 gamemd 1.001 反汇编确认，换 exe 全部失效）
+// 地址（本机 gamemd 1.001 反汇编确认）
 // ---------------------------------------------------------------------------
-static constexpr uintptr_t kResumeAfterCall = 0x004D942C;
-static constexpr uintptr_t kJumpTail        = 0x004D946C;
-static constexpr uintptr_t kUpdateEnter     = 0x0070D8F0; // bool __thiscall FootClass::UpdateEnter()
-static constexpr uintptr_t kPassengersAdd   = 0x00710670; // void __thiscall TechnoClass::AddPassenger(FootClass*)
-
-// ---------------------------------------------------------------------------
-// 偏移（来自 0x70D8F0 / 0x4D9427 附近实际指令）
-// ---------------------------------------------------------------------------
-static constexpr int  kEnterTarget   = 0x500;
-static constexpr int  kValidFlags    = 0x14;
-static constexpr int  kEnterFlag     = 0x90;
-static constexpr int  kLocation      = 0x9C;
-static constexpr int  kDestA         = 0x5A0;
-static constexpr int  kDestB         = 0x5A4;
-static constexpr int  kLeptonPerCell = 256;
-
-static constexpr size_t kSelfReadable   = 0x680;
-static constexpr size_t kTargetReadable = 0xB0;
+static constexpr uintptr_t kCellCmpSite  = 0x0073A68F; // 覆盖起点（mov cx,[eax]）
+static constexpr uintptr_t kCellCmpSame  = 0x0073A6A9; // 视作同格，继续原版流程
+static constexpr uintptr_t kCellCmpSkip  = 0x0073A7D2; // 原版“跳过”的落点
 
 // ---------------------------------------------------------------------------
 struct Config {
-    bool Enabled   = true;
-    bool DryRun    = true;   // 默认只观察，不动引擎状态
-    int  MaxCells  = 2;
-    int  Verbose   = 1;
+    bool Enabled  = true;
+    int  MaxCells = 2;
+    int  Verbose  = 1;
     char IniPath[MAX_PATH] = {};
 };
 static Config g_cfg;
@@ -114,18 +108,13 @@ static void EnsureInit() {
 
     const char* sec = "BoardingDistance";
     g_cfg.Enabled  = GetPrivateProfileIntA(sec, "Enabled", 1, g_cfg.IniPath) != 0;
-    g_cfg.DryRun   = GetPrivateProfileIntA(sec, "DryRun", 1, g_cfg.IniPath) != 0;
     g_cfg.MaxCells = GetPrivateProfileIntA(sec, "MaxCells", 2, g_cfg.IniPath);
     g_cfg.Verbose  = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
 
-    Log("init v12: Enabled=%d DryRun=%d MaxCells=%d ini=%s",
-        (int)g_cfg.Enabled, (int)g_cfg.DryRun, g_cfg.MaxCells, g_cfg.IniPath);
+    Log("init v13: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
 }
 
-// ---------------------------------------------------------------------------
-// 两个保险：内存可读 / 指针指向模块映像
-// ---------------------------------------------------------------------------
 static bool Readable(const void* p, size_t bytes) {
     if (!p || bytes == 0) return false;
     MEMORY_BASIC_INFORMATION mbi;
@@ -138,111 +127,43 @@ static bool Readable(const void* p, size_t bytes) {
     return start + bytes <= end;
 }
 
-static bool InImage(uintptr_t p) {
-    if (!p) return false;
-    MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(reinterpret_cast<const void*>(p), &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    return mbi.Type == MEM_IMAGE;
-}
-
-static bool LooksLikeObject(uintptr_t obj) {
-    if (!Readable(reinterpret_cast<void*>(obj), 4)) return false;
-    const uintptr_t vt = *reinterpret_cast<uintptr_t*>(obj);
-    return InImage(vt);
-}
-
-static DWORD ResumeWith(REGISTERS* R, bool flag) {
-    R->EAX((R->EAX() & 0xFFFFFF00u) | (flag ? 1u : 0u));
-    return kResumeAfterCall;
-}
-
 // ---------------------------------------------------------------------------
-// 主 hook：0x4D9427 的 call 0x70D8F0
+// hook：0x73A68F 起 26 字节（两处格坐标 cmp + 两处 jne）
+//   进入时 EAX = 乘客格坐标指针，EDI = 目标载具格坐标指针（都是栈上 CellStruct）
 // ---------------------------------------------------------------------------
-EXPORT_FUNC(BoardingDistance_OnMissionEnter)
+EXPORT_FUNC(BoardingDistance_OnCellCompare)
 {
     EnsureInit();
 
-    const uintptr_t self = static_cast<uintptr_t>(R->ESI());
-    if (!self) return ResumeWith(R, false);
+    const uintptr_t pa = static_cast<uintptr_t>(R->EAX());
+    const uintptr_t pb = static_cast<uintptr_t>(R->EDI());
 
-    const bool selfOk = Readable(reinterpret_cast<void*>(self), kSelfReadable)
-                     && LooksLikeObject(self);
+    if (!Readable(reinterpret_cast<void*>(pa), 4) || !Readable(reinterpret_cast<void*>(pb), 4))
+        return kCellCmpSkip;
 
-    bool doLoad = false;
-    int  dxc = -1, dyc = -1;
+    const int ax = *reinterpret_cast<short*>(pa);
+    const int ay = *reinterpret_cast<short*>(pa + 2);
+    const int bx = *reinterpret_cast<short*>(pb);
+    const int by = *reinterpret_cast<short*>(pb + 2);
 
-    if (g_cfg.Enabled && g_cfg.MaxCells > 0 && selfOk) {
-        void* pRaw = *reinterpret_cast<void**>(self + kEnterTarget);
-        if (pRaw && LooksLikeObject(reinterpret_cast<uintptr_t>(pRaw))
-                  && Readable(pRaw, kTargetReadable)) {
-            const uintptr_t tgt = reinterpret_cast<uintptr_t>(pRaw);
-            const unsigned char validFlag = *reinterpret_cast<unsigned char*>(tgt + kValidFlags);
-            const unsigned char enterFlag = *reinterpret_cast<unsigned char*>(tgt + kEnterFlag);
+    int dx = ax - bx; if (dx < 0) dx = -dx;
+    int dy = ay - by; if (dy < 0) dy = -dy;
 
-            if ((validFlag & 1u) && enterFlag) {
-                const int sx = *reinterpret_cast<int*>(self + kLocation);
-                const int sy = *reinterpret_cast<int*>(self + kLocation + 4);
-                const int tx = *reinterpret_cast<int*>(tgt + kLocation);
-                const int ty = *reinterpret_cast<int*>(tgt + kLocation + 4);
-
-                int dxl = sx - tx; if (dxl < 0) dxl = -dxl;
-                int dyl = sy - ty; if (dyl < 0) dyl = -dyl;
-                const int dx = dxl / kLeptonPerCell;
-                const int dy = dyl / kLeptonPerCell;
-                dxc = dx; dyc = dy;
-
-                if (dx <= g_cfg.MaxCells && dy <= g_cfg.MaxCells) {
-                    if (g_cfg.DryRun) {
-                        if (g_lines < 300) {
-                            ++g_lines;
-                            Log("cand: dx=%d dy=%d (leptons %d/%d) lim=%d -> DryRun，不动引擎",
-                                dx, dy, dxl, dyl, g_cfg.MaxCells);
-                        }
-                        // DryRun：什么都不改，交给原版
-                    } else {
-                        doLoad = true;
-                    }
-                } else if (g_lines < 300) {
-                    ++g_lines;
-                    Log("walk: dx=%d dy=%d (leptons %d/%d) lim=%d -> 交给原版",
-                        dx, dy, dxl, dyl, g_cfg.MaxCells);
-                }
-            }
+    if (g_cfg.Enabled && dx <= g_cfg.MaxCells && dy <= g_cfg.MaxCells) {
+        if (g_lines < 300) {
+            ++g_lines;
+            Log("near: dx=%d dy=%d lim=%d -> 视作同格，交给原版流程", dx, dy, g_cfg.MaxCells);
         }
+        return kCellCmpSame;
     }
 
-    if (!doLoad) {
-        const bool vanilla = reinterpret_cast<bool(__thiscall*)(void*)>(kUpdateEnter)(
-            reinterpret_cast<void*>(self));
-        return ResumeWith(R, vanilla);
-    }
-
-    void* pRaw = *reinterpret_cast<void**>(self + kEnterTarget);
-    if (!pRaw) {
-        const bool vanilla = reinterpret_cast<bool(__thiscall*)(void*)>(kUpdateEnter)(
-            reinterpret_cast<void*>(self));
-        return ResumeWith(R, vanilla);
-    }
-
-    *reinterpret_cast<void**>(self + kDestA) = nullptr;
-    *reinterpret_cast<void**>(self + kDestB) = nullptr;
-    *reinterpret_cast<void**>(self + kEnterTarget) = nullptr;
-    reinterpret_cast<void(__thiscall*)(void*, void*)>(kPassengersAdd)(
-        pRaw, reinterpret_cast<void*>(self));
-
-    if (g_lines < 300) {
-        ++g_lines;
-        Log("act: dx=%d dy=%d lim=%d -> 装载（DryRun=0）", dxc, dyc, g_cfg.MaxCells);
-    }
-    return kJumpTail;
+    return kCellCmpSkip;
 }
 
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v12 dll attached");
+        RawLog("load: BoardingDistance v13 dll attached");
     }
     return TRUE;
 }
