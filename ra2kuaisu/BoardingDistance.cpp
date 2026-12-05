@@ -1,41 +1,31 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v13)
+//  BoardingDistance.cpp  (v14)
 //  ---------------------------------------------------------------------------
-//  前面十几版都在错的地方打转，这一版换到真正的判定处。
+//  v13 实测：`near: dx=3 dy=1` 出现了 4 次，但用户确认“还是得走到旁边” ——
+//  说明放宽格相等比较只是过了第一关，后面还有一道门：
 //
-//  DryRun 已证明：我们不动引擎就不崩 → 崩因就是“自己把乘客塞进乘客表”。
-//  而反汇编 0x73A640 这一段后，原版上车判定的真身露出来了：
+//      73a6a9  push esi
+//      73a6aa  mov  ecx,ebp
+//      73a6ac  call 0x65ad50        ; Contains(链路) —— 乘客的 link 表里有没有这辆车
+//      73a6b1  test al,al
+//      73a6b3  je   0x73a7d2        ; 没有 → 直接跳过，不收人
 //
-//      73a640: mov  ecx,[esi+0x30]        ; 拿候选目标
-//      73a643: call 0x40dd70              ; 过滤成可进入对象
-//      73a648: mov  esi,eax               ; esi = 目标载具
-//      73a64f: call [eax+0x184]           ; GetMission()
-//      73a655: cmp  eax,0x7               ; 7 = Mission_Enter
-//      73a658: jne  0x73a7d2              ; 不是进入任务 → 跳过
-//      73a666: cmp  esi,ebp / je          ; 目标是自己 → 跳过
-//      73a677: call [edx+0x1b8]           ; 目标格坐标 → edi
-//      73a689: call [edx+0x1b8]           ; 自己格坐标 → eax
-//      73a68f: mov  cx,[eax]              ; ┐
-//      73a692: cmp  cx,[edi]              ; │ X 必须完全相等
-//      73a695: jne  0x73a7d2              ; │ 不等就跳过 —— 这就是“只能同格上车”
-//      73a69b: mov  dx,[eax+2]            ; │
-//      73a69f: cmp  dx,[edi+2]            ; │ Y 必须完全相等
-//      73a6a3: jne  0x73a7d2              ; ┘
-//      73a6a9: call 0x65ad50(esi)         ; Contains(link)
-//      73a6bd: [type+0x5e0] > 0           ; 载员容量
-//      73a6d9: call [edx+0x278](0xf, esi) ; QueryCanEnter
-//      73a768: mov  [ebp+0x11c],esi       ; 乘客.Transporter = 载具
-//      73a740: call [edx+0x394]           ; 载具侧完成上车
+//  `0x65AD50` 是 `bool __thiscall(FootClass* this, void* pTarget)`，
+//  遍历 `[this+0xE4]` 数组（长度 `[this+0xE8]`）找 `pTarget`。
+//  原版只有“走到同一格”之后这条 link 才成立，所以 3 格时 Contains 必然为假。
 //
-//  所以“3 格上车”根本不需要自己装人：只要把 0x73A68F 开始的那 26 个字节
-//  （两处 `cmp` + 两处 `jne`，到 0x73A6A9 的 push esi 为止）替换成
-//  “距离 ≤ MaxCells 就当作同格”，后面的流程（Contains、容量、QueryCanEnter、
-//  写 Transporter、载具侧收人）全部由原版继续跑，Ares 在该处的挂钩也照常触发。
+//  v14 把覆盖范围从 26 字节扩到 42 字节（0x73A68F → 0x73A6B9），
+//  用“格距 ≤ MaxCells”一并替换掉【格相等】和【Contains】两道门：
+//      · dx = dy = 0（原版同格）：仍然真的调一次 0x65AD50，
+//        结果跟原版完全一致（没 link 就照样跳过）→ MaxCells=0 时行为不变
+//      · 1 ≤ 格距 ≤ MaxCells：跳过 Contains，直接进容量 / QueryCanEnter /
+//        写 Transporter / 载具侧收人，全部原版
 //
-//  这样：不写任何私有状态、不调 Add、不代劳引擎任何 call。
-//  MaxCells=0 时行为与原版逐位一致。
+//  覆盖边界已核：全 .text 内没有任何 jmp/call 落在 0x73A6A0–0x73A6BD 区间，
+//  42 字节又正好停在 `0x73A6B9: mov eax,[esi]` 的指令起点上，安全。
 //
-//  .inj 同步改为： 73A68F=BoardingDistance_OnCellCompare,1A
+//  .inj： 73A68F=BoardingDistance_OnCellCompare,2A
+//   0x73A6B9 = 继续（原版后续），0x73A7D2 = 原版“跳过”落点
 // ===========================================================================
 
 #ifndef NOMINMAX
@@ -53,9 +43,14 @@
 // ---------------------------------------------------------------------------
 // 地址（本机 gamemd 1.001 反汇编确认）
 // ---------------------------------------------------------------------------
-static constexpr uintptr_t kCellCmpSite  = 0x0073A68F; // 覆盖起点（mov cx,[eax]）
-static constexpr uintptr_t kCellCmpSame  = 0x0073A6A9; // 视作同格，继续原版流程
-static constexpr uintptr_t kCellCmpSkip  = 0x0073A7D2; // 原版“跳过”的落点
+static constexpr uintptr_t kCellCmpSite = 0x0073A68F; // 覆盖起点
+static constexpr uintptr_t kCellCmpCont = 0x0073A6B9; // 放行：继续原版流程
+static constexpr uintptr_t kCellCmpSkip = 0x0073A7D2; // 原版“跳过”落点
+static constexpr uintptr_t kContainsFn  = 0x0065AD50; // bool __thiscall(FootClass*, void*)
+
+static constexpr int kTransporterOff = 0x11C;
+static constexpr int kLinkArrayOff   = 0xE4;
+static constexpr int kLinkCountOff   = 0xE8;
 
 // ---------------------------------------------------------------------------
 struct Config {
@@ -112,7 +107,7 @@ static void EnsureInit() {
     g_cfg.Verbose  = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
 
-    Log("init v13: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
+    Log("init v14: Enabled=%d MaxCells=%d ini=%s", (int)g_cfg.Enabled, g_cfg.MaxCells, g_cfg.IniPath);
 }
 
 static bool Readable(const void* p, size_t bytes) {
@@ -128,8 +123,8 @@ static bool Readable(const void* p, size_t bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// hook：0x73A68F 起 26 字节（两处格坐标 cmp + 两处 jne）
-//   进入时 EAX = 乘客格坐标指针，EDI = 目标载具格坐标指针（都是栈上 CellStruct）
+// hook：0x73A68F 起 42 字节
+//   进入时 EAX = 乘客格坐标指针，EDI = 目标载具格坐标指针，EBP = 乘客对象，ESI = 载具
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnCellCompare)
 {
@@ -149,21 +144,38 @@ EXPORT_FUNC(BoardingDistance_OnCellCompare)
     int dx = ax - bx; if (dx < 0) dx = -dx;
     int dy = ay - by; if (dy < 0) dy = -dy;
 
-    if (g_cfg.Enabled && dx <= g_cfg.MaxCells && dy <= g_cfg.MaxCells) {
+    if (!g_cfg.Enabled || dx > g_cfg.MaxCells || dy > g_cfg.MaxCells)
+        return kCellCmpSkip;
+
+    if (dx == 0 && dy == 0) {
+        // 原版同格路径：该过的 Contains 还是要过，行为与原版逐位一致
+        const uintptr_t passenger = static_cast<uintptr_t>(R->EBP());
+        const uintptr_t target    = static_cast<uintptr_t>(R->ESI());
+        if (!Readable(reinterpret_cast<void*>(passenger), kLinkCountOff + 4)
+         || !Readable(reinterpret_cast<void*>(target), 4))
+            return kCellCmpSkip;
+
+        const bool has = reinterpret_cast<char(__thiscall*)(void*, void*)>(kContainsFn)(
+            reinterpret_cast<void*>(passenger), reinterpret_cast<void*>(target)) != 0;
+
         if (g_lines < 300) {
             ++g_lines;
-            Log("near: dx=%d dy=%d lim=%d -> 视作同格，交给原版流程", dx, dy, g_cfg.MaxCells);
+            Log("same: dx=0 dy=0 link=%d -> %s", (int)has, has ? "继续" : "原版跳过");
         }
-        return kCellCmpSame;
+        return has ? kCellCmpCont : kCellCmpSkip;
     }
 
-    return kCellCmpSkip;
+    if (g_lines < 300) {
+        ++g_lines;
+        Log("near: dx=%d dy=%d lim=%d -> 放宽（跳过 link 校验）", dx, dy, g_cfg.MaxCells);
+    }
+    return kCellCmpCont;
 }
 
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v13 dll attached");
+        RawLog("load: BoardingDistance v14 dll attached");
     }
     return TRUE;
 }
