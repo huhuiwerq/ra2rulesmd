@@ -1,31 +1,31 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v15)
+//  BoardingDistance.cpp  (v16)
 //  ---------------------------------------------------------------------------
-//  v14 实测：`near: dx=3 dy=1` 放行了，但单位过几秒又出现 `same: dx=0` ——
-//  它还是走过去了。说明放行到 0x73A6B9 之后，还剩一道门：
+//  v15 的日志里一条 `canenter=` / `force:` / `deny:` 都没有 —— 而 0x73A6E2
+//  那条 jne 只要执行到就必然进回调（返回 1 会直接放行、非 1 会记一行），
+//  所以结论只有一个：**第二处 hook 根本没装上**。
+//  最可能的原因：Ares 有 1449 个 hook，0x73A6E2 早已被它改写成 E9 xx，
+//  Syringe 在那条地址上装不进去。第一处 0x73A68F 一直有效（near/same 都在打）。
 //
-//      73a6d9  push esi / push 0xf / mov ecx,ebp
-//      73a6dc  call [edx+0x278]     CanEnter(0xF, 载具)
-//      73a6df  cmp  eax,1
-//      73a6e2  jne  0x73A796        ← 不是 1 就走“继续走”分支
-//      73a6e8  ...                  ← 允许进入，后面才是真正的收人
+//  v16 放弃第二处 hook，把要绕的三段全部并在第一处（0x73A68F，42 字节）里做：
 //
-//  `0x73A796` 那段正是 `SetDestination(0,1)` + `SetMission(5)`，也就是
-//  “设定目的地、接着走” —— 与日志里“3 格放行后仍然走到同格”完全吻合。
-//  所以 CanEnter 在 3 格时给了非 1，很可能是它内部也在看链路 / 同格。
+//      73a6b9  mov eax,[esi] / call [eax+0x84]     GetType
+//      73a6c3  mov ecx,[eax+0x5e0] / test / jle     ← 载员上限 <= 0 就跳过
+//      73a6d9  call [edx+0x278]                     CanEnter(0xF, 载具)
+//      73a6df  cmp eax,1 / jne 0x73A796             ← 非 1 就“继续走”
+//      73a6e8  ...                                  ← 允许进入，后面才是收人
 //
-//  v15 在 `0x73A6E2` 再挂一处（6 字节），规则：
-//      · CanEnter 返回 1            → 走原版允许路径，不动
-//      · 返回非 1 且 dx=dy=0        → 原版继续走（同格都进不去就是真实原因：满员 / 类型不允许）
-//      · 返回非 1 且 1..MaxCells    → 先查载员容量，有余量才强制放行，否则同原版
-//  放行之后仍然是原版那一串：0x70C610 / 清 0x8C、0xC4 / 0x70DE00 /
-//  [载体+0x394] / 写 [乘客+0x11C] —— 不自己塞人。
+//  新规则：
+//      · 格距 > MaxCells            → 0x73A7D2（原版跳过）
+//      · 格距 = 0（原版同格）        → 真调一次 Contains，然后 0x73A6B9 / 0x73A7D2
+//      · 1 ≤ 格距 ≤ MaxCells        → 自查载员容量（[type+0x5E0] 上限、
+//                                      [载具+0x114] 当前），有余量就跳 0x73A6E8
+//                                      直接进“允许进入”，满载则回 0x73A7D2
 //
-//  ForceEnter=0 时本处只记录不改流程，用来做对照。
+//  放行后跑的仍是原版：0x70C610 → 清 0x8C/0xC4 → 0x70DE00 →
+//  [载具+0x394] → 写 [乘客+0x11C]，不自己塞乘客表。
 //
-//  .inj 两行：
-//      73A68F=BoardingDistance_OnCellCompare,2A
-//      73A6E2=BoardingDistance_OnCanEnter,6
+//  .inj 回到单行： 73A68F=BoardingDistance_OnCellCompare,2A
 // ===========================================================================
 
 #ifndef NOMINMAX
@@ -41,26 +41,18 @@
 #include <Syringe.h>
 
 // ---------------------------------------------------------------------------
-// 地址
-// ---------------------------------------------------------------------------
-static constexpr uintptr_t kCellCmpSite  = 0x0073A68F;
-static constexpr uintptr_t kCellCmpCont  = 0x0073A6B9;
-static constexpr uintptr_t kCellCmpSkip  = 0x0073A7D2;
-static constexpr uintptr_t kContainsFn   = 0x0065AD50;
+static constexpr uintptr_t kCellCmpSite = 0x0073A68F;
+static constexpr uintptr_t kCellCmpCont = 0x0073A6B9; // 原版格比较之后（容量检查）
+static constexpr uintptr_t kEnterPath   = 0x0073A6E8; // 跳过容量检查与 CanEnter，直接进“允许进入”
+static constexpr uintptr_t kCellCmpSkip = 0x0073A7D2; // 原版“跳过”落点
+static constexpr uintptr_t kContainsFn  = 0x0065AD50; // bool __thiscall(FootClass*, void*)
 
-static constexpr uintptr_t kCanEnterSite = 0x0073A6E2; // jne 0x73A796 (6 字节)
-static constexpr uintptr_t kCanEnterOk   = 0x0073A6E8; // 允许进入
-static constexpr uintptr_t kCanEnterNo   = 0x0073A796; // 继续走过去
-
-// ---------------------------------------------------------------------------
-// 偏移
-// ---------------------------------------------------------------------------
-static constexpr int kLocationOff    = 0x9C;  // 3 x int32 lepton
-static constexpr int kLeptonPerCell  = 256;
-static constexpr int kTypePtrOff     = 0x218; // TechnoTypeClass*
-static constexpr int kMaxPassOff     = 0x5E0; // TechnoTypeClass::Passengers
-static constexpr int kPassCountOff   = 0x114; // PassengerList 计数
-static constexpr int kLinkCountOff   = 0xE8;
+static constexpr int kLocationOff  = 0x9C;
+static constexpr int kLeptonPerCell = 256;
+static constexpr int kTypePtrOff   = 0x218;
+static constexpr int kMaxPassOff   = 0x5E0;
+static constexpr int kPassCountOff = 0x114;
+static constexpr int kLinkCountOff = 0xE8;
 
 // ---------------------------------------------------------------------------
 struct Config {
@@ -119,7 +111,7 @@ static void EnsureInit() {
     g_cfg.Verbose    = GetPrivateProfileIntA(sec, "Verbose", 1, g_cfg.IniPath);
     if (g_cfg.MaxCells < 0) g_cfg.MaxCells = 0;
 
-    Log("init v15: Enabled=%d ForceEnter=%d MaxCells=%d ini=%s",
+    Log("init v16: Enabled=%d ForceEnter=%d MaxCells=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.ForceEnter, g_cfg.MaxCells, g_cfg.IniPath);
 }
 
@@ -135,23 +127,6 @@ static bool Readable(const void* p, size_t bytes) {
     return start + bytes <= end;
 }
 
-// 两个对象的格距（lepton → 格）
-static void CellDelta(uintptr_t a, uintptr_t b, int& dx, int& dy) {
-    dx = dy = 0;
-    if (!Readable(reinterpret_cast<void*>(a + kLocationOff), 8)) return;
-    if (!Readable(reinterpret_cast<void*>(b + kLocationOff), 8)) return;
-    const int ax = *reinterpret_cast<int*>(a + kLocationOff);
-    const int ay = *reinterpret_cast<int*>(a + kLocationOff + 4);
-    const int bx = *reinterpret_cast<int*>(b + kLocationOff);
-    const int by = *reinterpret_cast<int*>(b + kLocationOff + 4);
-    int rx = ax - bx; if (rx < 0) rx = -rx;
-    int ry = ay - by; if (ry < 0) ry = -ry;
-    dx = rx / kLeptonPerCell;
-    dy = ry / kLeptonPerCell;
-}
-
-// ---------------------------------------------------------------------------
-// hook 1：0x73A68F 起 42 字节（格相等 + Contains 两道门）
 // ---------------------------------------------------------------------------
 EXPORT_FUNC(BoardingDistance_OnCellCompare)
 {
@@ -174,9 +149,11 @@ EXPORT_FUNC(BoardingDistance_OnCellCompare)
     if (!g_cfg.Enabled || dx > g_cfg.MaxCells || dy > g_cfg.MaxCells)
         return kCellCmpSkip;
 
+    const uintptr_t passenger = static_cast<uintptr_t>(R->EBP());
+    const uintptr_t target    = static_cast<uintptr_t>(R->ESI());
+
     if (dx == 0 && dy == 0) {
-        const uintptr_t passenger = static_cast<uintptr_t>(R->EBP());
-        const uintptr_t target    = static_cast<uintptr_t>(R->ESI());
+        // 原版同格：Contains 照查，行为与原版一致
         if (!Readable(reinterpret_cast<void*>(passenger), kLinkCountOff + 4)
          || !Readable(reinterpret_cast<void*>(target), 4))
             return kCellCmpSkip;
@@ -191,61 +168,22 @@ EXPORT_FUNC(BoardingDistance_OnCellCompare)
         return has ? kCellCmpCont : kCellCmpSkip;
     }
 
-    if (g_lines < 300) {
-        ++g_lines;
-        Log("near: dx=%d dy=%d lim=%d -> 放宽（跳过 link 校验）", dx, dy, g_cfg.MaxCells);
-    }
-    return kCellCmpCont;
-}
-
-// ---------------------------------------------------------------------------
-// hook 2：0x73A6E2 的 jne（CanEnter 结果判定）
-//   EAX = CanEnter 返回值；EBP = 乘客；ESI = 载具
-// ---------------------------------------------------------------------------
-EXPORT_FUNC(BoardingDistance_OnCanEnter)
-{
-    EnsureInit();
-
-    const int canEnter = static_cast<int>(R->EAX());
-    if (canEnter == 1) return kCanEnterOk;
-
-    const uintptr_t passenger = static_cast<uintptr_t>(R->EBP());
-    const uintptr_t target    = static_cast<uintptr_t>(R->ESI());
-
-    if (!g_cfg.Enabled || !g_cfg.ForceEnter) {
+    if (!g_cfg.ForceEnter) {
         if (g_lines < 300) {
             ++g_lines;
-            Log("canenter=%d (ForceEnter=%d) -> 原版继续走", canEnter, (int)g_cfg.ForceEnter);
+            Log("near: dx=%d dy=%d lim=%d (ForceEnter=0，不强制)", dx, dy, g_cfg.MaxCells);
         }
-        return kCanEnterNo;
+        return kCellCmpCont;
     }
 
-    if (!Readable(reinterpret_cast<void*>(target), kPassCountOff + 4)) return kCanEnterNo;
+    // 放宽路径：跳过“容量检查 + CanEnter”，自己先对容量把关
+    if (!Readable(reinterpret_cast<void*>(target), kPassCountOff + 4))
+        return kCellCmpSkip;
 
-    int dx = 0, dy = 0;
-    CellDelta(passenger, target, dx, dy);
-
-    if (dx == 0 && dy == 0) {
-        if (g_lines < 300) {
-            ++g_lines;
-            Log("canenter=%d 同格仍拒 -> 真实原因（满员/类型），交回原版", canEnter);
-        }
-        return kCanEnterNo;
-    }
-
-    if (dx > g_cfg.MaxCells || dy > g_cfg.MaxCells) {
-        if (g_lines < 300) {
-            ++g_lines;
-            Log("canenter=%d dx=%d dy=%d 超范围 -> 原版继续走", canEnter, dx, dy);
-        }
-        return kCanEnterNo;
-    }
-
-    // 载员容量检查：满载就不放行，避免越装
     const uintptr_t type = Readable(reinterpret_cast<void*>(target + kTypePtrOff), 4)
         ? *reinterpret_cast<uintptr_t*>(target + kTypePtrOff) : 0;
     if (!type || !Readable(reinterpret_cast<void*>(type + kMaxPassOff), 4))
-        return kCanEnterNo;
+        return kCellCmpSkip;
 
     const int maxPass = *reinterpret_cast<int*>(type + kMaxPassOff);
     const int curPass = *reinterpret_cast<int*>(target + kPassCountOff);
@@ -253,22 +191,22 @@ EXPORT_FUNC(BoardingDistance_OnCanEnter)
     if (maxPass <= 0 || curPass >= maxPass) {
         if (g_lines < 300) {
             ++g_lines;
-            Log("deny: canenter=%d dx=%d dy=%d 容量 %d/%d 已满", canEnter, dx, dy, curPass, maxPass);
+            Log("deny: dx=%d dy=%d 容量 %d/%d -> 原版跳过", dx, dy, curPass, maxPass);
         }
-        return kCanEnterNo;
+        return kCellCmpSkip;
     }
 
     if (g_lines < 300) {
         ++g_lines;
-        Log("force: canenter=%d dx=%d dy=%d 容量 %d/%d -> 放行进入", canEnter, dx, dy, curPass, maxPass);
+        Log("force: dx=%d dy=%d lim=%d 容量 %d/%d -> 直接进入", dx, dy, g_cfg.MaxCells, curPass, maxPass);
     }
-    return kCanEnterOk;
+    return kEnterPath;
 }
 
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v15 dll attached");
+        RawLog("load: BoardingDistance v16 dll attached");
     }
     return TRUE;
 }
