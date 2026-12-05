@@ -1,23 +1,22 @@
 ; ============================================================================
-;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v15）
+;  BoardingDistance.dll.inj  —  Syringe 插件描述文件（v16）
 ;  ----------------------------------------------------------------------------
 ;  格式：绝对虚拟地址 = 导出函数名 , 覆盖字节数(十六进制)
 ;
-;  ── 挂钩 1：0x73A68F 起 2A(42) 字节 ──────────────────────────────────────
+;  只保留一处 hook。v15 里 0x73A6E2 那条 jne 装了但从未触发，说明那个地址
+;  已被 Ares 的 hook 占用（Ares 共 1449 个 hook），Syringe 装不进去；而
+;  0x73A68F 一直有效，所以把“容量检查 + CanEnter”这两道也并到这里绕。
+;
+;  73A68F 起 2A(42) 个字节，覆盖：
 ;      mov cx,[eax] / cmp cx,[edi] / jne 0x73A7D2       ← X 格必须相等
 ;      mov dx,[eax+2] / cmp dx,[edi+2] / jne 0x73A7D2   ← Y 格必须相等
 ;      push esi / mov ecx,ebp / call 0x65AD50           ← Contains(链路)
 ;      test al,al / je 0x73A7D2
-;  停在 0x73A6B9: mov eax,[esi]。回调按 MaxCells 判格距；dx=dy=0 时仍真调
-;  Contains，与原版一致。
+;  正好停在 0x73A6B9: mov eax,[esi]。
 ;
-;  ── 挂钩 2：0x73A6E2 起 6 字节 ───────────────────────────────────────────
-;      cmp eax,1 / jne 0x73A796     ← CanEnter(0xF,载具) 的结果判定
-;  回调在“非 1 且格距在 MaxCells 内且载员有余量”时改走 0x73A6E8（允许进入），
-;  否则回 0x73A796（原版继续走）。放行后仍跑原版：0x70C610 / 清 0x8C、0xC4 /
-;  0x70DE00 / [载具+0x394] / 写 [乘客+0x11C]，不自塞乘客表。
+;  回调：格距 = 0 → 原版同格路径（仍真调 Contains）；1..MaxCells → 自查载员
+;  容量后跳 0x73A6E8（允许进入）；超范围 → 0x73A7D2。
 ;
 ;  文件名必须与 DLL 同名：BoardingDistance.dll <-> BoardingDistance.dll.inj
 ; ============================================================================
 73A68F=BoardingDistance_OnCellCompare,2A
-73A6E2=BoardingDistance_OnCanEnter,6
