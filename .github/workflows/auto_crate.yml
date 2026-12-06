@@ -20,14 +20,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup MSVC (x86)
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x86          # 必须显式写，RA2 是 32 位
-
-      - name: Build
+      - name: Build (MinGW)
         shell: cmd
-        run: cl /std:c++17 /EHsc /utf-8 /O2 auto_crate.cpp /Fe:auto_crate.exe /link user32.lib
+        run: |
+          where g++ || echo "g++ not found"
+          g++ -std=c++17 -O2 -static -o auto_crate.exe auto_crate.cpp -luser32
 
       - name: Verify
         shell: cmd
@@ -43,7 +40,6 @@ jobs:
           if exist auto_crate.ini copy auto_crate.ini dist\
 
       - name: Upload artifact
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: auto_crate_win32
