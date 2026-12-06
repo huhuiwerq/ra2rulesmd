@@ -1,11 +1,16 @@
-// AutoCrateHook.cpp  v0.3.13  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.3.14  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.3.13
+//  ★ 版本标记：v0.3.14
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.13” 开头
-//       · 文件大小约 31 KB（v0.3.3 ~ v0.3.12 的文件都比它小）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.14” 开头
+//       · 文件大小约 33 KB（v0.3.3 ~ v0.3.13 的文件都比它小）
 //       · 全文已经不再出现旧版那套段声明宏（0.3.8 起整段删掉了）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.3.14 关键改动：不再依赖 hook 才能工作。
+//      实测 v0.3.13：DLL 被 Syringe 加载了（日志有 load: 行），但没有 hb: 行，
+//      说明 .inj 没生效、hook 一次都没被调用 → 逻辑完全没跑。
+//      现在 DllMain 里起一个工作线程自己驱动，hook 装上就用 hook，没装上也不影响。
 //
 //  v0.3.12 起的自带日志：DllMain 一进就写一行，于是
 //      · 有 AutoCrateHook.log 且有 “load:” 行 → DLL 确实被加载了
@@ -116,6 +121,7 @@ static volatile LONG g_stop = 0;     // F10 之后不再干活
 static volatile LONG g_paused = 0;   // F9 暂停/继续
 static DWORD g_lastStep = 0;         // 上次逻辑步进的时间戳
 static volatile LONG g_kick = 0;     // 心跳计数器（BeatOnce 走 InterlockedExchange，必须是 LONG）
+static HANDLE g_thread = nullptr;    // 工作线程句柄（v0.3.14：不依赖 hook 也能跑）
 
 static const int kCellW = 128;       // 地图宽 128 格（cell = y*128 + x）
 static const int kLepton = 256;      // 每格 256 lepton
@@ -780,13 +786,39 @@ EXPORT_FUNC(AutoCrate_Tick) {
 // 参考实现连线程都不起 —— 逻辑由 hook 回调驱动，加载器锁里只留一句日志。
 // ============================================================
 
+// ============================================================
+// 工作线程（v0.3.14）：不依赖 hook 的兜底驱动
+//
+// 为什么要有它：v0.3.13 实测 DLL 被加载了（日志有 load:），但 .inj 没生效、
+// hook 一次都没被调用，日志里连 hb: 都没有 —— 逻辑等于没跑。
+// 所以这里自己起线程按 exec.interval 驱动：hook 装上就走 hook，没装上也能干活。
+//
+// 安全性：DllMain 里只 CreateThread、不等待；线程先 Sleep 3 秒避开游戏初始化；
+// 所有内存访问都经 SafeRead32 / SafeWrite32（SEH 兜住），write=0 时只读不写。
+// ============================================================
+
+static DWORD WINAPI WorkerThread(LPVOID) {
+    Sleep(3000);  // 给游戏把箱子链、单位表建起来的时间
+
+    RawLog("thread: 工作线程已启动（出现这行就说明不靠 hook 也在跑）");
+
+    for (;;) {
+        if (InterlockedCompareExchange(&g_stop, 0, 0) != 0) break;
+        StepIfDue();   // 内部按 exec.interval 节流，与 hook 共用同一套逻辑
+        Sleep(50);
+    }
+
+    RawLog("thread: 工作线程结束");
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hinst = hinst;
         DisableThreadLibraryCalls(hinst);
         OutputDebugStringA("[AutoCrateHook] DLL_PROCESS_ATTACH\n");
 
-        // ---- 加载即留痕（v0.3.12）----
+        // ---- 加载即留痕（v0.3.12 起）----
         // 以前日志只在 hook 被调用后才写：一旦 hook 没装上，日志文件根本不会出现，
         // 看起来就是「DLL 没起作用」，分不清是没加载还是加载了没挂钩。
         // 现在 DllMain 一进来就把路径算好、写一行 —— 日志文件存在与否本身就是判据。
@@ -801,7 +833,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.3.13 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.3.14 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -809,7 +841,17 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             std::snprintf(buf, sizeof(buf), "load: 日志 = %s", g_logPath);
             RawLog(buf);
         }
-        RawLog("load: 若日志只有 load: 几行而没有 hb: 行，说明 hook 没装上（查 .inj 文件名与 .def 导出名）");
+
+        // ---- v0.3.14：起工作线程，不必等 hook ----
+        g_thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
+        if (g_thread) {
+            RawLog("load: 工作线程已创建，3 秒后开始工作（不依赖 hook）");
+        } else {
+            RawLog("load: CreateThread 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // 卸载时只置标志，绝不在加载器锁里等线程（等锁会挂住游戏退出）
+        InterlockedExchange(&g_stop, 1);
     }
     return TRUE;
 }
