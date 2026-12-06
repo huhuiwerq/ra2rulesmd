@@ -1,4 +1,4 @@
-name: AutoGrate-dll
+name: AutoCrateHook-build-dll
 
 # 手动触发 + 推送到主分支时编译；打 v* 标签时额外出 Release。
 on:
@@ -18,13 +18,42 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # 已核实本仓库当前没有 .gitmodules，所以这行对现在的构建没有实际作用；
+          # 留着是为了将来引入 YRpp / Syringe 等子模块时不会因为没拉取而缺头文件。
+          submodules: recursive
 
-      # -A Win32 是关键：默认会编出 x64 DLL，Syringe 加载必失败
-      - name: Configure (Win32)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+      # 关键改动：不猜 Visual Studio 生成器名，也不依赖 -A 参数。
+      # msvc-dev-cmd 的 arch=x86 直接把编译器环境设成 32 位，
+      # 这样 cl 本身就是 x86，天然不会再编出 x64 DLL。
+      - name: Set up x86 MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
 
-      - name: Build (Release)
-        run: cmake --build build --config Release --parallel
+      - name: Show toolchain
+        run: |
+          cmake --version
+          where cl
+          where nmake
+
+      # 用 NMake 生成器（MSVC 自带，不额外依赖 Ninja），单配置 + Release
+      - name: Configure (x86)
+        run: cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      # 失败时把 CMake 的探测日志带出来，方便定位（不然只有 exit code 1）
+      - name: Upload CMake logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmake-logs
+          path: |
+            build/CMakeFiles/CMakeOutput.log
+            build/CMakeFiles/CMakeError.log
+          if-no-files-found: ignore
 
       # 用 PE 头里的 Machine 字段确认是 x86（0x014C），而不是 x64（0x8664）
       - name: Verify PE machine is x86
@@ -37,7 +66,7 @@ jobs:
           $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
           Write-Host ("machine = 0x{0:X4}" -f $machine)
           if ($machine -ne 0x014C) {
-            throw ("Not a 32-bit DLL (machine=0x{0:X4}); check -A Win32" -f $machine)
+            throw ("Not a 32-bit DLL (machine=0x{0:X4}); check the x86 toolchain step" -f $machine)
           }
 
       - name: Upload artifact
