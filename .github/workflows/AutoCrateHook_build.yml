@@ -1,0 +1,54 @@
+name: build-dll
+
+# 手动触发 + 推送到主分支时编译；打 v* 标签时额外出 Release。
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 打 tag 时创建 Release 需要
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # -A Win32 是关键：默认会编出 x64 DLL，Syringe 加载必失败
+      - name: Configure (Win32)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+
+      - name: Build (Release)
+        run: cmake --build build --config Release --parallel
+
+      # 用 PE 头里的 Machine 字段确认是 x86（0x014C），而不是 x64（0x8664）
+      - name: Verify PE machine is x86
+        shell: pwsh
+        run: |
+          $dll = "build/out/AutoCrateHook.dll"
+          if (-not (Test-Path $dll)) { throw "DLL not found: $dll" }
+          $bytes = [System.IO.File]::ReadAllBytes($dll)
+          $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("machine = 0x{0:X4}" -f $machine)
+          if ($machine -ne 0x014C) {
+            throw ("Not a 32-bit DLL (machine=0x{0:X4}); check -A Win32" -f $machine)
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoCrateHook-dll
+          path: build/out/AutoCrateHook.dll
+          if-no-files-found: error
+
+      - name: Attach DLL to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/out/AutoCrateHook.dll
