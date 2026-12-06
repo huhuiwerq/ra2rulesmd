@@ -1,11 +1,23 @@
-// AutoCrateHook.cpp  v0.3.19  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.3.20  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.3.19
+//  ★ 版本标记：v0.3.20
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.19” 开头
-//       · 文件大小约 44 KB（v0.3.3 ~ v0.3.18 的文件都比它小）
-//       · 日志里会出现 “单实例保护” 字样（只有 v0.3.19 起才有）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.20” 开头
+//       · 文件大小约 46 KB（v0.3.3 ~ v0.3.19 的文件都比它小）
+//       · 日志里会出现 “diag-slot” / “diag-tank”（只有 v0.3.20 起才有）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.3.20 加标定诊断（不改任何行为）：
+//      v0.3.19 的 670 行实机日志里，`箱子 0 个` 出现 167/167 次、坦克位置
+//      167/167 全「读不到」、`已捡 0`。原因已经明确两半：
+//        ① 坦克：[tank] addr = 0x00000000，ReadTankPos 第一行就 return false
+//           —— 不是代码错，是 ini 里还没填坦克对象地址；
+//        ② 箱链：[game] base = 0x0087F940 是 YR 1.001 的社区值，而日志里
+//           next=0 / next 非指针 / 指针槽不可读 三种状态交替出现 → 这个地址
+//           大概率不对（换引擎版本、换 MOD、或换局后地址就变了）。
+//      做法：新增 [diag] slots，心跳时把每个候选地址的原始 DWORD 打出来；
+//            坦克那一行则打出 addr、两处偏移是否可读、以及换算出的格坐标。
+//            只是「多看几眼」，不参与决策、不写内存。
 //
 //  v0.3.19 修「双线程」：
 //      v0.3.18 实机日志每行都写两遍，两个 tid（17684 / 14116）同时跑 ——
@@ -288,6 +300,9 @@ struct Cfg {
     int nodeSize = 0x100;
     int maxNodes = 512;
 
+    // [diag] 标定辅助（v0.3.20）：候选指针槽列表，心跳时逐槽打印原始 DWORD
+    std::vector<std::uint32_t> diagSlots;
+
     // [tank] 坦克
     std::uint32_t tankAddr = 0;
     int offX = 0x9C;  // 单位坐标 x（lepton）；参考实现验证过的偏移
@@ -364,6 +379,29 @@ static bool LoadCfg(Cfg& c) {
     c.cellMode = cm == "bytes" ? kBytes : (cm == "pair" ? kPair : kPacked);
     c.nodeSize = (int)IniNum("game", "node_size", c.nodeSize);
     c.maxNodes = (int)IniNum("game", "max_nodes", c.maxNodes);
+
+    // [diag] slots = 0x0087F940,0x0087F8C0,...  —— 逗号/空格分隔，最多 8 个
+    // 目的：把候选地址的原始值直接打到日志里，一眼看出哪个位置才像「指针槽」。
+    {
+        std::string ds = IniStr("diag", "slots", "");
+        std::uint32_t cur = 0;
+        bool have = false;
+        for (std::size_t i = 0; i <= ds.size(); ++i) {
+            const char ch = (i < ds.size()) ? ds[i] : ',';
+            if (ch == ',' || ch == ' ' || ch == '\t' || ch == ';') {
+                if (have && c.diagSlots.size() < 8) c.diagSlots.push_back(cur);
+                cur = 0;
+                have = false;
+                if (ch == ';') break;   // 分号之后当注释，不再解析
+            } else {
+                int d = -1;
+                if (ch >= '0' && ch <= '9') d = ch - '0';
+                else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+                else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
+                if (d >= 0) { cur = (cur << 4) | (std::uint32_t)d; have = true; }
+            }
+        }
+    }
 
     c.tankAddr = (std::uint32_t)IniNum("tank", "addr", (long)c.tankAddr);
     c.offX = (int)IniNum("tank", "off_x", c.offX);
@@ -803,6 +841,42 @@ static void StepIfDue() {
         if (havePos)
             Log("beat #%d: 坦克在 %d,%d，半径 %d 格，write=%s", beatNo, p.first, p.second,
                 g_cfg.radius, g_cfg.write ? "1（会真的下发）" : "0（只看不动）");
+
+        // ---- v0.3.20 标定诊断：把原始读数直接打出来 ----
+        // 箱链为什么读不到，看这一行就够了：
+        //   某个槽打出 00000000 → 该地址读得到、但链是空的（基址可能对、箱子确实没有）
+        //   某个槽打出 87xxxxxx 之类 → 像指针，值得把 [game] base 改成它再试
+        //   某个槽打出 ~~ → 该地址根本不可读（基址错、或换局后地址变了）
+        if (!g_cfg.diagSlots.empty()) {
+            char buf[600];
+            int off = std::snprintf(buf, sizeof(buf), "diag-slot #%d:", beatNo);
+            for (std::size_t i = 0; i < g_cfg.diagSlots.size(); ++i) {
+                if (off < 0 || off >= (int)sizeof(buf) - 24) break;
+                const std::uint32_t a = g_cfg.diagSlots[i];
+                std::uint32_t v = 0;
+                if (SafeRead32(a, &v))
+                    off += std::snprintf(buf + off, sizeof(buf) - off, " %08X=%08X", a, v);
+                else
+                    off += std::snprintf(buf + off, sizeof(buf) - off, " %08X=~~", a);
+            }
+            Log("%s", buf);
+        }
+
+        // 坦克为什么读不到：addr=0 时压根不读（见 ReadTankPos 第一行），
+        // 所以这一行会直接把「还没填地址」这件事说出来；填了地址则打出两个原始 lepton 值。
+        if (!g_cfg.tankAddr) {
+            Log("diag-tank #%d: [tank] addr=0 —— 未指定坦克，现在只做检测，不会控制任何单位", beatNo);
+        } else {
+            std::uint32_t xr = 0, yr = 0;
+            const bool rx = SafeRead32(g_cfg.tankAddr + (std::uint32_t)g_cfg.offX, &xr);
+            const bool ry = SafeRead32(g_cfg.tankAddr + (std::uint32_t)g_cfg.offY, &yr);
+            Log("diag-tank #%d: addr=%08X raw[+%X]=%s raw[+%X]=%s", beatNo, g_cfg.tankAddr,
+                (unsigned)g_cfg.offX, rx ? "ok" : "不可读", (unsigned)g_cfg.offY,
+                ry ? "ok" : "不可读");
+            if (rx && ry)
+                Log("diag-tank #%d: lepton x=%u y=%u → cell %d,%d（若与坦克实际所在格不符，说明 off_x/off_y 不对）",
+                    beatNo, xr, yr, LeptonToCell(xr), LeptonToCell(yr));
+        }
     }
 }
 
@@ -961,7 +1035,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.3.19 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.3.20 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
