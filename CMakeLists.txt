@@ -1,5 +1,5 @@
 # ============================================================
-#  CMakeLists.txt — 红警2 自动捡宝箱 · Syringe 注入版0.3.1
+#  CMakeLists.txt — 红警2 自动捡宝箱 · Syringe 注入版
 #
 #  目标产物：32 位的 AutoCrateHook.dll，交给 Syringe 注入 gamemd.exe
 #
@@ -34,13 +34,18 @@ project(AutoCrateHook VERSION 0.1.0 LANGUAGES CXX)
 #  这里再兜一道底，避免编出 x64 白跑一趟。
 # ------------------------------------------------------------
 if(WIN32)
+  # 只对“明确是 64 位”报错。
+  # 不能写成 elseif(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)：在部分生成器/镜像上
+  # 这个变量在 configure 阶段还是空的，空值被当成 0，会误判成“无法确定位数”
+  # 而直接 FATAL_ERROR —— 那样会一秒内就失败，且看不到任何编译信息。
   if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR
       "This DLL must be 32-bit: gamemd.exe is a 32-bit process.\n"
-      "Visual Studio generator: pass -A Win32\n"
-      "MinGW: use an i686 (32-bit) toolchain")
-  elseif(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(FATAL_ERROR "Cannot determine pointer size; refusing to guess 32/64-bit")
+      "Use an x86 toolchain: msvc-dev-cmd arch=x86 / MinGW i686 / -A Win32")
+  endif()
+  if(CMAKE_GENERATOR_PLATFORM AND NOT CMAKE_GENERATOR_PLATFORM STREQUAL "Win32")
+    message(FATAL_ERROR
+      "Generator platform is '${CMAKE_GENERATOR_PLATFORM}', but this DLL must be 32-bit (Win32)")
   endif()
 else()
   # Linux/macOS 上没有 windows.h，编不出 DLL；允许配置通过，仅仅为了让
