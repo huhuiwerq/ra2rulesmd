@@ -1,5 +1,5 @@
 // ============================================================
-//  AutoCrateHook.cpp — 红警2 自动捡宝箱 · Syringe 注入版3.9
+//  AutoCrateHook.cpp — 红警2 自动捡宝箱 · Syringe 注入版（3.9）
 //
 //  这是一个 32 位 DLL，由 Syringe 注入到 gamemd.exe 进程内运行。
 //  和 exe 版的区别：不需要 OpenProcess，直接读写游戏地址空间；
@@ -19,10 +19,10 @@
 //  编译：见 AutoCrateHook_build.bat（x86）
 //  仅限单机。联机使用属于作弊。
 // ============================================================
- 
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
- 
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -34,50 +34,50 @@
 #include <map>
 #include <string>
 #include <vector>
- 
+
 #include "AutoCrate_SyringeCompat.h"
- 
+
 // 让空声明段在最终映像里保留（防止链接器 /OPT:REF 扔掉）
 SYRINGE_EMPTY_HOOK_DECL(g_empty_hook_decl);
- 
+
 // ============================================================
 // 全局状态
 // ============================================================
- 
+
 static HINSTANCE g_hinst = nullptr;
 static HANDLE g_thread = nullptr;
 static volatile LONG g_stop = 0;
 static volatile LONG g_paused = 0;
 static std::string g_dir;      // DLL 所在目录
 static std::FILE* g_logFile = nullptr;
- 
+
 static const int kCellW = 128;
 static const int kLepton = 256;
- 
+
 using Pos = std::pair<int, int>;
- 
+
 inline int XyCell(int x, int y) { return y * kCellW + x; }
 inline Pos CellXy(int cell) { return Pos(cell % kCellW, cell / kCellW); }
 inline int LeptonToCell(std::uint32_t v) { return (int)(v / kLepton); }
 inline bool ValidXy(Pos p) {
     return p.first >= 0 && p.first < kCellW && p.second >= 0 && p.second < kCellW;
 }
- 
+
 // ============================================================
 // 日志（DLL 没有控制台：OutputDebugString + 文件）
 // ============================================================
- 
+
 static void Log(const char* fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
- 
+
     OutputDebugStringA("[AutoCrateHook] ");
     OutputDebugStringA(buf);
     OutputDebugStringA("\n");
- 
+
     if (g_logFile) {
         SYSTEMTIME st;
         GetLocalTime(&st);
@@ -85,11 +85,11 @@ static void Log(const char* fmt, ...) {
         std::fflush(g_logFile);
     }
 }
- 
+
 // ============================================================
 // 进程内内存访问（SEH 包住，读不到就返回 false，绝不炸游戏）
 // ============================================================
- 
+
 static bool SafeRead32(std::uint32_t addr, std::uint32_t* out) {
     __try {
         *out = *(volatile std::uint32_t*)(std::uintptr_t)addr;
@@ -98,7 +98,7 @@ static bool SafeRead32(std::uint32_t addr, std::uint32_t* out) {
         return false;
     }
 }
- 
+
 static bool SafeWrite32(std::uint32_t addr, std::uint32_t value) {
     __try {
         *(volatile std::uint32_t*)(std::uintptr_t)addr = value;
@@ -107,14 +107,14 @@ static bool SafeWrite32(std::uint32_t addr, std::uint32_t value) {
         return false;
     }
 }
- 
+
 // ============================================================
 // 配置（只读 DLL 同目录 AutoCrate_config.ini，字段与 exe 版一致）
 // ============================================================
- 
+
 enum Metric { kCheb = 0, kManhattan = 1, kEuclid = 2 };
 enum CellMode { kPacked = 0, kBytes = 1, kPair = 2 };
- 
+
 struct Cfg {
     std::uint32_t base = 0x0087F940;
     int nextOff = 0;
@@ -122,39 +122,39 @@ struct Cfg {
     CellMode cellMode = kPacked;
     int nodeSize = 0x100;
     int maxNodes = 512;
- 
+
     std::uint32_t tankAddr = 0;
     int offX = 0, offY = 0;
- 
+
     int radius = 8;
     Metric metric = kCheb;
- 
+
     int order = 0;  // 0 = 近到远, 1 = 链表顺序
     double timeoutSec = 20.0;
     double reissueSec = 4.0;
     double blackTtlSec = 45.0;
- 
+
     bool patrolEnable = true;
     int patrolSteps = 6;
     std::string patrolDir = "random";
     double patrolSpeed = 3.0;
     bool patrolAvoidBack = true;
     double patrolPauseSec = 1.0;
- 
+
     int destOff = 0;
     int missionOff = 0;
     int mission = 2;
     bool write = false;
     double intervalSec = 0.4;
 };
- 
+
 static std::string Trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return "";
     size_t b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
 }
- 
+
 static bool LoadCfg(Cfg& c) {
     std::string path = g_dir + "\\AutoCrate_config.ini";
     std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -166,7 +166,7 @@ static bool LoadCfg(Cfg& c) {
     char line[1024];
     while (std::fgets(line, sizeof(line), f)) text += line;
     std::fclose(f);
- 
+
     std::map<std::string, std::string> kv;
     std::string section;
     size_t pos = 0;
@@ -192,7 +192,7 @@ static bool LoadCfg(Cfg& c) {
             if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
         kv[section + "." + k] = Trim(v);
     }
- 
+
     auto num = [&](const char* key, long def) -> long {
         auto it = kv.find(key);
         if (it == kv.end() || it->second.empty()) return def;
@@ -215,7 +215,7 @@ static bool LoadCfg(Cfg& c) {
         auto it = kv.find(key);
         return (it == kv.end() || it->second.empty()) ? def : it->second;
     };
- 
+
     c.base = (std::uint32_t)num("game.base", (long)c.base);
     c.nextOff = (int)num("game.next_off", c.nextOff);
     c.cellOff = (int)num("game.cell_off", c.cellOff);
@@ -223,48 +223,48 @@ static bool LoadCfg(Cfg& c) {
     c.cellMode = cm == "bytes" ? kBytes : (cm == "pair" ? kPair : kPacked);
     c.nodeSize = (int)num("game.node_size", c.nodeSize);
     c.maxNodes = (int)num("game.max_nodes", c.maxNodes);
- 
+
     c.tankAddr = (std::uint32_t)num("tank.addr", (long)c.tankAddr);
     c.offX = (int)num("tank.off_x", c.offX);
     c.offY = (int)num("tank.off_y", c.offY);
- 
+
     c.radius = (int)num("search.radius", c.radius);
     std::string mt = str("search.metric", "chebyshev");
     c.metric = mt == "manhattan" ? kManhattan : (mt == "euclid" ? kEuclid : kCheb);
- 
+
     std::string od = str("pick.order", "nearest");
     c.order = od == "list" ? 1 : 0;
     c.timeoutSec = dbl("pick.timeout", c.timeoutSec);
     c.reissueSec = dbl("pick.reissue", c.reissueSec);
     c.blackTtlSec = dbl("pick.black_ttl", c.blackTtlSec);
- 
+
     c.patrolEnable = flag("patrol.enable", c.patrolEnable);
     c.patrolDir = str("patrol.dir", "random");
     c.patrolSteps = (int)num("patrol.steps", c.patrolSteps);
     c.patrolSpeed = dbl("patrol.speed", c.patrolSpeed);
     c.patrolAvoidBack = flag("patrol.avoid_backtrack", c.patrolAvoidBack);
     c.patrolPauseSec = dbl("patrol.pause", c.patrolPauseSec);
- 
+
     c.destOff = (int)num("exec.dest_off", c.destOff);
     c.missionOff = (int)num("exec.mission_off", c.missionOff);
     c.mission = (int)num("exec.mission", c.mission);
     c.write = flag("exec.write", c.write);
     c.intervalSec = dbl("exec.interval", c.intervalSec);
- 
+
     if (c.radius < 0) c.radius = 0;
     if (c.intervalSec < 0.05) c.intervalSec = 0.05;
     return true;
 }
- 
+
 // ============================================================
 // 箱子表（走 .syhks00 同款的“指针槽 → 链表”）
 // ============================================================
- 
+
 struct Crate {
     std::uint32_t addr = 0;
     int cell = -1;
 };
- 
+
 static bool ReadCrates(const Cfg& c, std::vector<Crate>& out, std::string& reason) {
     out.clear();
     std::uint32_t head = 0;
@@ -287,7 +287,7 @@ static bool ReadCrates(const Cfg& c, std::vector<Crate>& out, std::string& reaso
             return true;
         }
         seen[head] = true;
- 
+
         std::uint32_t cellRaw = 0;
         if (c.cellMode == kPacked) {
             if (!SafeRead32(head + (std::uint32_t)c.cellOff, &cellRaw)) {
@@ -312,7 +312,7 @@ static bool ReadCrates(const Cfg& c, std::vector<Crate>& out, std::string& reaso
             }
             out.push_back(Crate{head, XyCell((int)xr, (int)yr)});
         }
- 
+
         std::uint32_t next = 0;
         if (!SafeRead32(head + (std::uint32_t)c.nextOff, &next)) {
             reason = "next 不可读";
@@ -323,11 +323,11 @@ static bool ReadCrates(const Cfg& c, std::vector<Crate>& out, std::string& reaso
     reason = "达到上限";
     return true;
 }
- 
+
 // ============================================================
 // 决策（与 exe 版同口径，纯函数便于替换）
 // ============================================================
- 
+
 static double Dist(Pos a, Pos b, Metric m) {
     int dx = std::abs(a.first - b.first);
     int dy = std::abs(a.second - b.second);
@@ -335,7 +335,7 @@ static double Dist(Pos a, Pos b, Metric m) {
     if (m == kEuclid) return std::sqrt((double)(dx * dx + dy * dy));
     return (double)(dx > dy ? dx : dy);
 }
- 
+
 static const std::map<std::string, Pos>& Dirs() {
     static const std::map<std::string, Pos> d = {
         {"n", {0, -1}},  {"s", {0, 1}},    {"e", {1, 0}},   {"w", {-1, 0}},
@@ -343,13 +343,13 @@ static const std::map<std::string, Pos>& Dirs() {
     };
     return d;
 }
- 
+
 static std::string DirName(Pos d) {
     for (const auto& kv : Dirs())
         if (kv.second == d) return kv.first;
     return "?";
 }
- 
+
 static Pos PickPatrolDir(const std::string& cfgDir, const Pos* lastDir, bool avoidBack) {
     auto it = Dirs().find(cfgDir);
     if (it != Dirs().end()) return it->second;
@@ -363,7 +363,7 @@ static Pos PickPatrolDir(const std::string& cfgDir, const Pos* lastDir, bool avo
     }
     return names[std::rand() % names.size()];
 }
- 
+
 static bool PatrolTarget(Pos pos, Pos dir, int steps, Pos& out, Pos& outDir) {
     Pos cur = dir;
     for (int t = 0; t < 8; ++t) {
@@ -385,11 +385,11 @@ static bool PatrolTarget(Pos pos, Pos dir, int steps, Pos& out, Pos& outDir) {
     }
     return false;
 }
- 
+
 // ============================================================
 // 下发移动（进程内直接写字段；write=false 时只看不动）
 // ============================================================
- 
+
 static bool SendMove(const Cfg& c, Pos xy) {
     if (!c.write) return false;
     if (!c.tankAddr || !c.destOff) return false;
@@ -399,11 +399,11 @@ static bool SendMove(const Cfg& c, Pos xy) {
     if (c.missionOff) SafeWrite32(c.tankAddr + (std::uint32_t)c.missionOff, (std::uint32_t)c.mission);
     return true;
 }
- 
+
 // ============================================================
 // 主循环（在工作线程里跑，不碰游戏主线程）
 // ============================================================
- 
+
 struct TargetState {
     bool active = false;
     std::uint32_t addr = 0;
@@ -411,7 +411,7 @@ struct TargetState {
     DWORD started = 0;
     DWORD lastIssue = 0;
 };
- 
+
 struct PatrolState {
     bool active = false;
     Pos xy{0, 0};
@@ -419,7 +419,7 @@ struct PatrolState {
     DWORD eta = 0;
     DWORD lastIssue = 0;
 };
- 
+
 struct BotState {
     TargetState target;
     PatrolState patrol;
@@ -429,7 +429,7 @@ struct BotState {
     Pos lastDir{0, 0};
     int picked = 0, timeouts = 0, issued = 0, patrols = 0;
 };
- 
+
 static bool ReadTankPos(const Cfg& c, Pos& out) {
     if (!c.tankAddr) return false;
     std::uint32_t xr = 0, yr = 0;
@@ -440,18 +440,18 @@ static bool ReadTankPos(const Cfg& c, Pos& out) {
     out = p;
     return true;
 }
- 
+
 static void Tick(const Cfg& c, BotState& st) {
     const DWORD now = GetTickCount();
- 
+
     Pos livePos{0, 0};
     const bool live = ReadTankPos(c, livePos);
     const Pos pos = live ? livePos : st.lastPos;
- 
+
     std::vector<Crate> crates;
     std::string reason;
     ReadCrates(c, crates, reason);
- 
+
     // 1) 有目标：等箱子消失 / 超时拉黑 / 定期重发
     if (st.target.active) {
         bool alive = false;
@@ -483,7 +483,7 @@ static void Tick(const Cfg& c, BotState& st) {
         }
         return;
     }
- 
+
     // 2) 半径内找箱子
     std::vector<Crate> cands;
     for (const Crate& cr : crates) {
@@ -519,7 +519,7 @@ static void Tick(const Cfg& c, BotState& st) {
             ok ? "" : " [write=false，未实际下发]");
         return;
     }
- 
+
     // 3) 巡逻
     if (!c.patrolEnable) {
         if (!st.patrol.active) Log("半径 %d 格内无箱子，巡逻已关闭", c.radius);
@@ -543,7 +543,7 @@ static void Tick(const Cfg& c, BotState& st) {
         }
         return;
     }
- 
+
     const Pos dir = PickPatrolDir(c.patrolDir, st.hasLastDir ? &st.lastDir : nullptr,
                                   c.patrolAvoidBack);
     Pos pt{0, 0}, outDir{0, 0};
@@ -567,23 +567,23 @@ static void Tick(const Cfg& c, BotState& st) {
         DirName(outDir).c_str(), (int)dist, pt.first, pt.second, etaSec,
         ok ? "" : " [write=false，未实际下发]");
 }
- 
+
 // ============================================================
 // 工作线程
 // ============================================================
- 
+
 static bool HotkeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
- 
+
 static DWORD WINAPI BotThread(LPVOID) {
     char modulePath[MAX_PATH] = {0};
     GetModuleFileNameA(g_hinst, modulePath, MAX_PATH);
     std::string p(modulePath);
     size_t slash = p.find_last_of("\\/");
     g_dir = (slash == std::string::npos) ? "." : p.substr(0, slash);
- 
+
     std::string logPath = g_dir + "\\AutoCrateHook.log";
     g_logFile = std::fopen(logPath.c_str(), "ab");
- 
+
     Cfg cfg;
     if (!LoadCfg(cfg)) {
         Log("配置读取失败，线程退出（DLL 仍留在进程内）");
@@ -591,13 +591,13 @@ static DWORD WINAPI BotThread(LPVOID) {
         g_logFile = nullptr;
         return 1;
     }
- 
+
     Log("已启动：半径 %d 格（%s），顺序 %s，巡逻 %s，写出 %s", cfg.radius,
         cfg.metric == kCheb ? "chebyshev" : (cfg.metric == kManhattan ? "manhattan" : "euclid"),
         cfg.order == 0 ? "nearest" : "list", cfg.patrolEnable ? "开" : "关",
         cfg.write ? "开" : "关（只看不动）");
     Log("坦克对象 0x%08X，箱子指针槽 0x%08X。F9 暂停/继续，F10 退出。", cfg.tankAddr, cfg.base);
- 
+
     BotState st;
     bool f9Pressed = false, f10Pressed = false;
     while (InterlockedCompareExchange(&g_stop, 0, 0) == 0) {
@@ -609,14 +609,14 @@ static DWORD WINAPI BotThread(LPVOID) {
             Log(now ? "继续" : "暂停");
         }
         f9Pressed = f9;
- 
+
         const bool f10 = HotkeyDown(VK_F10);
         if (f10 && !f10Pressed) {
             Log("F10，线程退出");
             break;
         }
         f10Pressed = f10;
- 
+
         if (InterlockedCompareExchange(&g_paused, 0, 0) == 0) {
             // 不用 __try 包住 Tick：MSVC 下含 C++ 对象的函数不能用 __try
             // （会报 C2712）。读写的安全性由 SafeRead32 / SafeWrite32 内部保证。
@@ -624,7 +624,7 @@ static DWORD WINAPI BotThread(LPVOID) {
         }
         Sleep((DWORD)(cfg.intervalSec * 1000.0));
     }
- 
+
     Log("结束：捡到 %d 个，超时 %d 次，下达 %d 条，巡逻 %d 次", st.picked, st.timeouts,
         st.issued, st.patrols);
     if (g_logFile) {
@@ -633,11 +633,11 @@ static DWORD WINAPI BotThread(LPVOID) {
     }
     return 0;
 }
- 
+
 // ============================================================
 // DllMain：只起线程，绝不在加载器锁里干活
 // ============================================================
- 
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hinst = hinst;
@@ -656,7 +656,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     }
     return TRUE;
 }
- 
+
 // ============================================================
 // 可选导出：Syringe 握手
 //
@@ -677,10 +677,6 @@ extern "C" __declspec(dllexport) HRESULT __stdcall SyringeHandshake(void* infoRa
     return S_OK;
 }
 #endif
- 
-// 显式引用空声明，避免被链接器丢弃。
-// 必须带 __declspec(dllexport)：这个函数没有任何调用者，Release 的 /OPT:REF
-// 会把它整条裁掉；一旦被裁掉，.def 里再指向它就会报 LNK2001。
-extern "C" __declspec(dllexport) void AutoCrateHook_keep_decl() {
-    (void)&g_empty_hook_decl;
-}
+
+// 显式引用空声明，避免被链接器丢弃
+extern "C" void AutoCrateHook_keep_decl() { (void)&g_empty_hook_decl; }
