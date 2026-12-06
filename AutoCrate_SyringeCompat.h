@@ -61,11 +61,21 @@ constexpr const char* kHostsSection = ".syexe00";
 
 }  // namespace syringe
 
-// 把数据放进指定 PE 段
+// 把数据放进指定 PE 段。
+//
+// 关键：MSVC 里 __declspec(allocate("<段>")) 之前，该段必须已用 #pragma section
+// 声明过，否则报
+//   error C2341: '<段>': segment must be defined using #pragma data_seg,
+//                 code_seg or section prior to use
+// 所以把声明做进宏本体（__pragma(section(...))）：声明紧贴 allocate，
+// 不依赖 include 顺序，也不会因为某个条件编译分支没走到而漏掉。
 #if defined(_MSC_VER)
+#  pragma section(".syhks00", read)
+#  define SYRINGE_DECLARE_SECTION(name) __pragma(section(name, read))
 #  define SYRINGE_SECTION(name) __declspec(allocate(name))
 #  define SYRINGE_USED
 #else
+#  define SYRINGE_DECLARE_SECTION(name)
 #  define SYRINGE_SECTION(name) __attribute__((section(name), used))
 #  define SYRINGE_USED __attribute__((used))
 #endif
@@ -73,6 +83,7 @@ constexpr const char* kHostsSection = ".syexe00";
 // 一条“空” hook 声明：全 0，加载器会跳过它，但段本身存在，
 // 于是把本 DLL 认作 Syringe 兼容的 hook host。
 #define SYRINGE_EMPTY_HOOK_DECL(varname)                       \
+    SYRINGE_DECLARE_SECTION(".syhks00")                        \
     SYRINGE_SECTION(".syhks00") SYRINGE_USED                   \
     static const ::syringe::HookDecl varname = {0u, 0u, 0u, 0u}
 
@@ -84,6 +95,7 @@ constexpr const char* kHostsSection = ".syexe00";
 // 能独立编译；真要打补丁时请改用官方 Syringe.h，别用本宏。
 #define DEFINE_HOOK(address, name, size)                                     \
     extern "C" int __cdecl name(::syringe::Registers* regs);                 \
+    SYRINGE_DECLARE_SECTION(".syhks00")                                      \
     SYRINGE_SECTION(".syhks00") SYRINGE_USED                                 \
     static const ::syringe::HookDecl syringe_decl_##name = {                 \
         (std::uint32_t)(address), (std::uint32_t)(size),                     \
@@ -92,6 +104,7 @@ constexpr const char* kHostsSection = ".syexe00";
 
 // 同一函数挂第二个地址
 #define DEFINE_HOOK_AGAIN(address, name, size)                               \
+    SYRINGE_DECLARE_SECTION(".syhks00")                                      \
     SYRINGE_SECTION(".syhks00") SYRINGE_USED                                 \
     static const ::syringe::HookDecl syringe_decl_again_##name = {           \
         (std::uint32_t)(address), (std::uint32_t)(size),                     \

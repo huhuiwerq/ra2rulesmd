@@ -678,5 +678,9 @@ extern "C" __declspec(dllexport) HRESULT __stdcall SyringeHandshake(void* infoRa
 }
 #endif
 
-// 显式引用空声明，避免被链接器丢弃
-extern "C" void AutoCrateHook_keep_decl() { (void)&g_empty_hook_decl; }
+// 显式引用空声明，避免被链接器丢弃。
+// 必须带 __declspec(dllexport)：这个函数没有任何调用者，Release 的 /OPT:REF
+// 会把它整条裁掉；一旦被裁掉，.def 里再指向它就会报 LNK2001。
+extern "C" __declspec(dllexport) void AutoCrateHook_keep_decl() {
+    (void)&g_empty_hook_decl;
+}

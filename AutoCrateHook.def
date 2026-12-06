@@ -1,14 +1,8 @@
 LIBRARY AutoCrateHook
-EXPORTS
-    ; 骨架默认不导出任何东西。
-    ;
-    ; 1) 可选握手：AutoCrateHook.cpp 末尾的 #if 0 改成 #if 1 后，
-    ;    把下面这行的注释去掉即可：
-    ; SyringeHandshake
-    ;
-    ; 2) 真正的钩子函数由 AutoCrate_SyringeCompat.h 里的 DEFINE_HOOK 自动导出，
-    ;    不用在这里手写。
-    ;
-    ; 3) 想让加载器认得这个 DLL，靠的是 AutoCrateHook.cpp 里的
-    ;    .syhks00 段（已放一条全 0 的空声明），不依赖导出表。
-    AutoCrateHook_keep_decl
+; 不写 EXPORTS：
+;   - 唯一导出符号 AutoCrateHook_keep_decl 已在源码里用 __declspec(dllexport) 声明；
+;   - 加载器认得这个 DLL 靠的是 .syhks00 段（源码里放了一条全 0 的空声明），与导出表无关；
+;   - 这里若再导出一份，MSVC 会报 LNK4197（重复指定导出），且 .def 指向「没有调用者的
+;     函数」在 Release /OPT:REF 下有 LNK2001 风险。
+; 以后要加真 hook：用 AutoCrate_SyringeCompat.h 的 DEFINE_HOOK（自带 dllexport），
+; 或在此补 EXPORTS 段（例如 SyringeHandshake）。
