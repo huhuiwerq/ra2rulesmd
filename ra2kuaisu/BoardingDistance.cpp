@@ -1,30 +1,33 @@
 // ===========================================================================
-//  BoardingDistance.cpp  (v31)
-//  —— 给日志加毫秒、自增序号与单位标识，用来查“谁先到、谁先上”
+//  BoardingDistance.cpp  (v32)
+//  —— 修 v30/v31 的致命错误：QueryCanEnter 的 this 与参数传反了，导致全员被拒
 //  ---------------------------------------------------------------------------
-//  用户现象（2026-12-05 20:27 日志，MaxCells=4，1 个步兵 + 几辆坦克）：
-//      “所有坦克到达载具周围后，必须等步兵上车，其他坦克才能上；希望先到先上。”
+//  v31 实测（2026-12-05 21:00，MaxCells=4）现象：所有单位又只能走进载具，
+//  日志里几乎每一行都是
+//      deny[link|link]: CanEnter(0xF)=0 ... -> 交给原版
+//  连 `dx=0 dy=0`（已经同格）也一样被拒 —— 这说明问题不在容量，而在调用本身。
 //
-//  先排除一个可能：**坦克不是“不归插件管”**。扫描 gamemd.exe 里所有引用
-//  0x4D9290 的 vtable 槽，一共三处，第 144 槽全部指向它：
-//      0x7E8C94  （FootClass 层的共享实现）
-//      0x7EB058  = InfantryClass::AbsVTable（YRpp 实测值）
-//      0x7F5C70  = UnitClass::AbsVTable（YRpp 实测值）
-//  也就是说坦克与步兵共用同一个 Mission_Enter，我们那三处 hook 对坦克一样生效。
+//  回查原版 0x73A6B9 段的反汇编：
+//      73a6b9  mov  eax,[esi] / mov ecx,esi / call [eax+0x84]   ; 取载具类型
+//      73a6c3  mov  ecx,[eax+0x5e0]                             ; ★ 载员上限在这里
+//      73a6c9  test ecx,ecx / jle 0x73A7D2                      ; <=0 就不收
+//      73a6d1  mov  edx,[ebp]                                   ; edx = 乘客的 vtable
+//      73a6d4  push esi                                         ; 参数2 = 载具
+//      73a6d5  push 0xf                                         ; 参数1 = mission 0xF
+//      73a6d7  mov  ecx,ebp                                     ; this = 乘客
+//      73a6d9  call [edx+0x278]                                 ; 乘客->QueryCanEnter(0xF, 载具)
 //
-//  我们的判定本身没有排队概念：谁先进入 MaxCells 范围，谁就当场被装。所以
-//  “必须等步兵”不可能是这里主动做的排序，只能从两处找：
-//      a) 先到的单位在那一帧没能通过判定（目标解析失败 / CanEnter 返回非 1），
-//         被交回原版，于是走去同格；而后到的恰好通过了 → 看起来像“后到先上”；
-//      b) 引擎（Ares/要塞本身）在装载节奏上另有约束。
+//  也就是说：**this 是乘客，参数是载具**。v30 写成了 `载具->QueryCanEnter(0xF, 乘客)`，
+//  两个方向全反，于是任何目标、任何距离都返回 0，整批单位被自己拦下。
+//  v32 把它改回来：vtable 从乘客（self）取，this=self，参数=tgt。
 //
-//  但旧日志看不出真实先后：时间只到秒，同一秒 20 条全挤在一起，而且 LogPerSec=20
-//  会把行直接丢掉。v31 因此只改日志，不动任何判定逻辑：
-//      · 时间戳加毫秒（`[20:27:27.412]`）；
-//      · 每行带自增序号（`#37`），序号即真实发生顺序，被限流跳号也看得出来；
-//      · 每行带单位标识 `esi=`（对象地址）与 `vt=`（vtable 地址，
-//        0x7EB058=步兵、0x7F5C70=载具、0x7E8C94=其它 Foot）。
-//  排查时把 ini 的 LogPerSec 设 0（不限），一次定向测试就能看清先后。
+//  顺带纠正一个旧结论：`[type+0x5E0]` **确实是载员上限**（73a6c3 就在用它，<=0 表示不载人）。
+//  v18 当年实测 m5E0=0，是因为那时 ESI 已经被 0x73A648 换成了别的对象，不是字段错。
+//
+//  仍然保留的开关：ini 的 CheckCanEnter。
+//      =1（默认）装载前问引擎一次，满了/类型不符就 deny 并交回原版；
+//      =0 则跳过，等同 v29 行为（只判距离，会往已满的载具里继续塞人）。
+//      若哪天再出现“只能走进去”，第一件事就是把它设 0 对照。
 // ===========================================================================
 //
 //  Mission_Enter（0x4D9290）挂点：
@@ -42,7 +45,7 @@
 //        73a740  call [esi+0x394]     ; EnterTransport → 0x710670（★ 已调）
 //      ★ 73a768  mov [ebp+0x11C],esi ; 乘客.Transporter = 载具
 //
-//  .inj 三行，长度均 ≥ 5：
+//  .inj 三行，长度均 ≥ 5（Syringe 写 jmp rel32 至少需 5 字节）：
 //      4D9427=BoardingDistance_OnMissionEnter,5
 //      4D929B=BoardingDistance_OnLinkFetch,A
 //      4D92ED=BoardingDistance_OnEnterAllowed,6
@@ -145,7 +148,6 @@ static bool LogAllowed() {
     return true;
 }
 
-// 序号即真实发生顺序；被限流跳号也说明中间发生过别的
 static void Log(const char* fmt, ...) {
     if (!g_cfg.Verbose) return;
     if (!LogAllowed()) return;
@@ -190,7 +192,7 @@ static void EnsureInit() {
     if (g_cfg.LogPerSec < 0) g_cfg.LogPerSec = 0;
     if (g_cfg.MaxLogLines < 0) g_cfg.MaxLogLines = 0;
 
-    Log("init v31: Enabled=%d DryRun=%d ClearAfter=%d CheckCanEnter=%d MaxCells=%d LogPerSec=%d ini=%s",
+    Log("init v32: Enabled=%d DryRun=%d ClearAfter=%d CheckCanEnter=%d MaxCells=%d LogPerSec=%d ini=%s",
         (int)g_cfg.Enabled, (int)g_cfg.DryRun, (int)g_cfg.ClearAfter,
         (int)g_cfg.CheckCanEnter, g_cfg.MaxCells, g_cfg.LogPerSec, g_cfg.IniPath);
 }
@@ -231,6 +233,7 @@ static bool IsLiveObj(uintptr_t p, uintptr_t self) {
     return vt && InImage(vt);
 }
 
+// 目标优先级：link（引擎认定的进入目标）→ EnterTarget → Destination
 static uintptr_t ResolveTarget(uintptr_t self, uintptr_t linkHint, const char** srcOut)
 {
     if (IsLiveObj(linkHint, self)) { *srcOut = "link"; return linkHint; }
@@ -245,14 +248,16 @@ static uintptr_t ResolveTarget(uintptr_t self, uintptr_t linkHint, const char** 
     return 0;
 }
 
-static int QueryCanEnterF(uintptr_t tgt, uintptr_t self)
+// 引擎自己的收人判定。原版 0x73A6D9：this=乘客(ebp)，参数=载具(esi)、mission 0xF。
+// v30/v31 把 this 和参数传反了（用载具当 this），结果任何目标都返回 0。
+static int QueryCanEnterF(uintptr_t self, uintptr_t tgt)
 {
-    const uintptr_t vt = *reinterpret_cast<uintptr_t*>(tgt);
+    const uintptr_t vt = *reinterpret_cast<uintptr_t*>(self);
     if (!vt || !Readable(reinterpret_cast<void*>(vt + kCanEnterSlot + 4), 4)) return -1;
     const uintptr_t fn = *reinterpret_cast<uintptr_t*>(vt + kCanEnterSlot);
     if (!fn || !InImage(fn)) return -1;
     return reinterpret_cast<int(__thiscall*)(void*, int, void*)>(fn)(
-        reinterpret_cast<void*>(tgt), kMissionEnterTransport, reinterpret_cast<void*>(self));
+        reinterpret_cast<void*>(self), kMissionEnterTransport, reinterpret_cast<void*>(tgt));
 }
 
 static DWORD ResumeWith(REGISTERS* R, bool flag) {
@@ -310,7 +315,7 @@ static bool TryBoard(uintptr_t self, const char* src, bool verboseWalk, uintptr_
     }
 
     if (g_cfg.CheckCanEnter) {
-        const int can = QueryCanEnterF(tgt, self);
+        const int can = QueryCanEnterF(self, tgt);
         if (can >= 0 && can != 1) {
             Log("deny[%s|%s]: CanEnter(0xF)=%d dx=%d dy=%d tgt=%08X esi=%08X vt=%08X -> 交给原版",
                 src, tsrc, can, dx, dy, (unsigned)tgt,
@@ -399,7 +404,7 @@ EXPORT_FUNC(BoardingDistance_OnEnterAllowed)
 // ---------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        RawLog("load: BoardingDistance v31 dll attached");
+        RawLog("load: BoardingDistance v32 dll attached");
     }
     return TRUE;
 }
