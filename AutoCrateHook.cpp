@@ -1,11 +1,22 @@
-// AutoCrateHook.cpp  v0.3.15  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.3.16  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.3.15
+//  ★ 版本标记：v0.3.16
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.15” 开头
-//       · 文件大小约 33 KB（v0.3.3 ~ v0.3.14 的文件都比它小）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.16” 开头
+//       · 文件大小约 35 KB（v0.3.3 ~ v0.3.15 的文件都比它小）
 //       · 全文已经不再出现旧版那套段声明宏（0.3.8 起整段删掉了）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.3.16 修「线程起来了但没跑」：
+//      v0.3.15 实机日志只有 load: 四行（含「工作线程已创建」），却始终没有
+//      thread: —— 线程进到了函数里，但 3 秒后那条日志没落盘。
+//      做法：① 线程第一条日志改用纯 Win32 手写（RawBootLog，不碰 snprintf /
+//            malloc / std::string），先把「线程确实进来了」钉死在日志里；
+//            ② 线程主体抽成 ThreadBodyImpl，外面用 __try/__except 兜住 ——
+//            线程里出任何异常只写一行 thread-crash 然后自己退出，
+//            绝不再带崩整个 gamemd.exe；
+//            ③ 改正两处过期注释（旧注释把配置名写成 AutoCrate_config.ini）。
+//      另外：配置文件只有 AutoCrateHook.ini 生效，日志第二行就是它的实际路径。
 //
 //  v0.3.15 修「启动不了游戏」：
 //      v0.3.14 在 DllMain 里 CreateThread，却仍保留了 DisableThreadLibraryCalls。
@@ -18,12 +29,6 @@
 //  v0.3.14 起：不依赖 hook 也能工作（hook 装上就走 hook，没装上走工作线程）。
 //
 //  v0.3.12 起的自带日志：DllMain 一进就写一行，于是
-
-// 是否用工作线程驱动逻辑。默认 1；若游戏仍起不来，编译时加 -DAUTOCRATE_USE_THREAD=0
-// 退回「只靠 hook」的模式（此时必须在游戏目录放好 AutoCrateHook.dll.inj）。
-#ifndef AUTOCRATE_USE_THREAD
-#  define AUTOCRATE_USE_THREAD 1
-#endif
 //      · 有 AutoCrateHook.log 且有 “load:” 行 → DLL 确实被加载了
 //      · 没有这个文件 → Syringe 根本没加载它（看 syringe.log 的 FindDLLs）
 //      · 有 load 但没 “hb:” 行 → DLL 进去了，但 hook 没装上（查 .inj）
@@ -41,12 +46,18 @@
 //      回调里**原样补调 0x70D8F0**（this = ESI）再把 EAX 放回去，然后跳回
 //      0x004D942C —— 与原版逐字节等价，这条 hook 不改变任何游戏行为。
 //
-//  行为（参数读 DLL 同目录 AutoCrate_config.ini）：
+//  行为（参数读 DLL 同目录 AutoCrateHook.ini —— 只有这一个配置文件生效）：
 //    读箱子链 → 按坦克周围 radius 格筛选 → 按顺序取最近/表头 → 半径内没箱子就巡逻
 //    exec.write=0 时只算不动（默认），确认偏移后再打开。
 //
 //  仅限单机。联机使用属于作弊。
 // ============================================================
+
+// 是否用工作线程驱动逻辑。默认 1；若游戏仍起不来，编译时加 -DAUTOCRATE_USE_THREAD=0
+// 退回「只靠 hook」的模式（此时必须在游戏目录放好 AutoCrateHook.dll.inj）。
+#ifndef AUTOCRATE_USE_THREAD
+#  define AUTOCRATE_USE_THREAD 1
+#endif
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX          // 必须在 windows.h 之前：否则 min/max 宏会破坏 std::min/std::max
@@ -228,7 +239,7 @@ static bool SafeWrite32(std::uint32_t addr, std::uint32_t value) {
 }
 
 // ============================================================
-// 配置：GetPrivateProfileStringA / IntA 读 AutoCrate_config.ini
+// 配置：GetPrivateProfileStringA / IntA 读 AutoCrateHook.ini（唯一生效的配置文件）
 // ============================================================
 
 enum Metric { kCheb = 0, kManhattan = 1, kEuclid = 2 };
@@ -812,10 +823,54 @@ EXPORT_FUNC(AutoCrate_Tick) {
 // ============================================================
 
 #if AUTOCRATE_USE_THREAD
-static DWORD WINAPI WorkerThread(LPVOID) {
-    // 第一句只用纯 Win32，不碰 CRT，哪怕 CRT 线程数据有问题也不会在这里崩
-    OutputDebugStringA("[AutoCrateHook] WorkerThread entered\n");
 
+// ============================================================
+// v0.3.16：线程专用日志 —— 全程不碰 CRT
+//
+// 为什么要专门再造一个：v0.3.15 的日志里「工作线程已创建」有了，但 3 秒后的
+// thread: 一直不出现。分不清是线程根本没进去、还是进去后崩在 CRT 上。
+// 这个函数只用 Win32（OutputDebugStringA / CreateFileA / WriteFile / GetLocalTime），
+// 时间戳用 PutU2 手写两位数字 —— 不调 snprintf、不碰 malloc/std::string。
+// 线程一进来先调它，只要日志里出现 thread-boot:，就证明线程本身没问题。
+// ============================================================
+
+static char* PutU2(char* p, int v) {          // 写两位十进制，避免 snprintf
+    *p++ = (char)('0' + (v / 10) % 10);
+    *p++ = (char)('0' + v % 10);
+    return p;
+}
+
+static void RawBootLog(const char* text) {
+    OutputDebugStringA("[AutoCrateHook] ");
+    OutputDebugStringA(text);
+    OutputDebugStringA("\n");
+
+    if (!g_logPath[0]) return;
+    HANDLE h = CreateFileA(g_logPath, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[768];
+    char* p = line;
+    *p++ = '[';
+    p = PutU2(p, st.wHour);   *p++ = ':';
+    p = PutU2(p, st.wMinute); *p++ = ':';
+    p = PutU2(p, st.wSecond); *p++ = ']'; *p++ = ' ';
+    for (const char* s = text; *s && p < line + sizeof(line) - 4; ++s) *p++ = *s;
+    *p++ = '\r'; *p++ = '\n';
+
+    DWORD written = 0;
+    WriteFile(h, line, (DWORD)(p - line), &written, nullptr);
+    CloseHandle(h);
+}
+
+// 线程主体：这里可以放心用 C++ 对象（std::string 等），
+// 但绝不能自己带 __try —— MSVC 下「需要栈展开的函数」不能用 __try（C2712）。
+// 所以 __try 放在外面的 WorkerThread 里，本函数只负责干活。
+static void ThreadBodyImpl() {
     Sleep(3000);  // 给游戏把箱子链、单位表建起来的时间
 
     RawLog("thread: 工作线程已启动（出现这行就说明不靠 hook 也在跑）");
@@ -827,6 +882,20 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     }
 
     RawLog("thread: 工作线程结束");
+}
+
+static DWORD WINAPI WorkerThread(LPVOID) {
+    // 第一条记录用纯 Win32 写：证明线程真的进来了（不依赖 CRT 初始化成功）
+    RawBootLog("thread-boot: 线程已进入，3 秒后开始工作");
+
+    // ★ v0.3.16 关键：线程里的任何异常都在这里被吃掉。
+    //   以前线程一崩就带崩整个 gamemd.exe，表现就是「启动不了游戏」。
+    //   现在只写一行 thread-crash，线程自己退出，游戏照跑（退回 hook 驱动）。
+    __try {
+        ThreadBodyImpl();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        RawBootLog("thread-crash: 线程内出现异常，已捕获并退出（游戏不受影响，之后只靠 hook 驱动）");
+    }
     return 0;
 }
 #endif
@@ -855,7 +924,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.3.15 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.3.16 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
