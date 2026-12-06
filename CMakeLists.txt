@@ -1,5 +1,5 @@
 # ============================================================
-#  CMakeLists.txt — 红警2 自动捡宝箱 · Syringe 注入版
+#  CMakeLists.txt — 红警2 自动捡宝箱 · Syringe 注入版0.3.1
 #
 #  目标产物：32 位的 AutoCrateHook.dll，交给 Syringe 注入 gamemd.exe
 #
