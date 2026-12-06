@@ -1,0 +1,14 @@
+LIBRARY AutoCrateHook
+EXPORTS
+    ; 骨架默认不导出任何东西。
+    ;
+    ; 1) 可选握手：AutoCrateHook.cpp 末尾的 #if 0 改成 #if 1 后，
+    ;    把下面这行的注释去掉即可：
+    ; SyringeHandshake
+    ;
+    ; 2) 真正的钩子函数由 AutoCrate_SyringeCompat.h 里的 DEFINE_HOOK 自动导出，
+    ;    不用在这里手写。
+    ;
+    ; 3) 想让加载器认得这个 DLL，靠的是 AutoCrateHook.cpp 里的
+    ;    .syhks00 段（已放一条全 0 的空声明），不依赖导出表。
+    AutoCrateHook_keep_decl
