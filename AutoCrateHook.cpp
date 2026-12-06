@@ -1,11 +1,34 @@
-// AutoCrateHook.cpp  v0.3.16  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.3.18  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.3.16
+//  ★ 版本标记：v0.3.18
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.16” 开头
-//       · 文件大小约 35 KB（v0.3.3 ~ v0.3.15 的文件都比它小）
-//       · 全文已经不再出现旧版那套段声明宏（0.3.8 起整段删掉了）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.18” 开头
+//       · 文件大小约 42 KB（v0.3.3 ~ v0.3.17 的文件都比它小）
+//       · 日志里会出现 “_beginthreadex” 字样（只有 v0.3.18 起才有）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.3.18 改用 _beginthreadex 创建线程：
+//      前三版的实机日志一直是「有 load:、没有 thread-boot:」。
+//      CreateThread 不初始化 CRT 的每线程数据，/MT 静态 CRT 下线程可能在
+//      真正进入 WorkerThread 之前就崩掉（所以连第一句纯 Win32 日志都留不下）。
+//      做法：① 顶部 include <process.h>；
+//            ② WorkerThread 签名改成 _beginthreadex 要的
+//               `static unsigned __stdcall WorkerThread(void*)`；
+//            ③ DllMain 里 CreateThread 换成 _beginthreadex，日志里带上 tid。
+//      v0.3.17 的 PIN 模块保留（防 FreeLibrary 撤走线程指令页），两者互补。
+//
+//  v0.3.17 修「线程一行都没执行」：
+//      v0.3.16 实机日志仍是四行 load:，连 thread-boot: 都没有。
+//      而 thread-boot: 走的是纯 Win32（RawBootLog），g_logPath 也已经算好，
+//      写不出来只可能是「WorkerThread 根本没被执行」——不是执行时崩了。
+//      DllMain 里 CreateThread 建好的线程要等 loader lock 释放才真正开始跑；
+//      如果这期间 DLL 被 FreeLibrary 探测性卸载，线程启动时指令页已经撤销，
+//      结果就是静默消失、顺手把游戏拖崩（v0.3.13 日志里 load: 同秒两遍，
+//      就是探测 + 正式各加载一次的证据）。
+//      做法：① DllMain 里先用 GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_PIN)
+//            把自己钉在进程里，FreeLibrary 只减引用计数、不会真的卸载；
+//            ② 日志新增 pin: 一行，钉住成功与否一眼可见；
+//            ③ 线程创建后再补一行提示，说明 thread-boot: 缺失意味着什么。
 //
 //  v0.3.16 修「线程起来了但没跑」：
 //      v0.3.15 实机日志只有 load: 四行（含「工作线程已创建」），却始终没有
@@ -63,6 +86,8 @@
 #define NOMINMAX          // 必须在 windows.h 之前：否则 min/max 宏会破坏 std::min/std::max
 
 #include <windows.h>
+
+#include <process.h>      // v0.3.18：_beginthreadex（由 CRT 自己初始化线程数据）
 
 #include <algorithm>
 #include <cmath>
@@ -884,7 +909,10 @@ static void ThreadBodyImpl() {
     RawLog("thread: 工作线程结束");
 }
 
-static DWORD WINAPI WorkerThread(LPVOID) {
+// v0.3.18：签名改成 _beginthreadex 要求的形式（__stdcall + unsigned 返回）。
+// 原先是 CreateThread 的 DWORD WINAPI 签名；两者 ABI 一致，这里让签名与
+// 实际使用的 _beginthreadex 对齐，避免以后再被问「签名对不对」。
+static unsigned __stdcall WorkerThread(void*) {
     // 第一条记录用纯 Win32 写：证明线程真的进来了（不依赖 CRT 初始化成功）
     RawBootLog("thread-boot: 线程已进入，3 秒后开始工作");
 
@@ -924,7 +952,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.3.16 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.3.18 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -933,18 +961,58 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             RawLog(buf);
         }
 
+        // ---- v0.3.17：把自己钉在进程里，防止被 FreeLibrary 卸载 ----
+        // 为什么要这么做：v0.3.16 的 WorkerThread 第一句就是纯 Win32 的
+        // RawBootLog（不碰 CRT，g_logPath 也已算好），可日志里连 thread-boot:
+        // 都没有 —— 说明线程函数一行都没执行，而不是执行时崩了。
+        // DllMain 里建好的线程要等 loader lock 释放才真正开始跑；如果这期间
+        // DLL 被 FreeLibrary 探测性卸掉（v0.3.13 日志里 load: 出现过同秒两遍，
+        // 就是探测 + 正式各加载一次），线程启动时指令页已撤销，于是静默消失。
+        // PIN 之后引用计数永久 +1，FreeLibrary 不再真正卸载，线程代码始终有效。
+        {
+            HMODULE hSelf = nullptr;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                   (LPCSTR)hinst, &hSelf)) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "pin: 已钉住本模块（base=0x%p），FreeLibrary 不会再卸载它",
+                              (void*)hSelf);
+                RawLog(buf);
+            } else {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "pin: 钉住失败（err=%lu）—— 线程仍可能被卸载打断",
+                              (unsigned long)GetLastError());
+                RawLog(buf);
+            }
+        }
+
 #if AUTOCRATE_USE_THREAD
-        g_thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
-        if (g_thread) {
-            RawLog("load: 工作线程已创建，3 秒后开始工作（不依赖 hook）");
+        // v0.3.18：改用 _beginthreadex，不用 CreateThread。
+        // CreateThread 不初始化 CRT 的每线程数据（/MT 静态 CRT 下尤其危险），
+        // 线程可能在真正进入 WorkerThread 之前就崩掉 —— 这正是 v0.3.14 ~ v0.3.17
+        // 一路「有 load:、没有 thread-boot:」最可能的解释之一。
+        // _beginthreadex 会先把这个线程的 CRT 数据准备好，再交给 CreateThread。
+        unsigned threadId = 0;
+        uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
+        if (th) {
+            g_thread = (HANDLE)th;
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "load: 工作线程已创建（_beginthreadex, tid=%u），3 秒后开始工作（不依赖 hook）",
+                          threadId);
+            RawLog(buf);
+            RawLog("load: 线程第一句会写 thread-boot:；若始终没有这一行，说明线程没能执行");
         } else {
-            RawLog("load: CreateThread 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
+            RawLog("load: _beginthreadex 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
         }
 #else
         RawLog("load: 工作线程已按编译开关关闭（AUTOCRATE_USE_THREAD=0），只靠 hook 驱动");
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
-        // 卸载时只置标志，绝不在加载器锁里等线程（等锁会挂住游戏退出）
+        // 卸载时只置标志，绝不在加载器锁里等线程（等锁会挂住游戏退出）。
+        // v0.3.17 起本模块已被 PIN，正常流程下这里不会再来；留着是兜底。
         InterlockedExchange(&g_stop, 1);
     }
     return TRUE;
