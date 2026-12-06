@@ -1,11 +1,19 @@
-// AutoCrateHook.cpp  v0.3.18  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.3.19  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.3.18
+//  ★ 版本标记：v0.3.19
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.18” 开头
-//       · 文件大小约 42 KB（v0.3.3 ~ v0.3.17 的文件都比它小）
-//       · 日志里会出现 “_beginthreadex” 字样（只有 v0.3.18 起才有）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.19” 开头
+//       · 文件大小约 44 KB（v0.3.3 ~ v0.3.18 的文件都比它小）
+//       · 日志里会出现 “单实例保护” 字样（只有 v0.3.19 起才有）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.3.19 修「双线程」：
+//      v0.3.18 实机日志每行都写两遍，两个 tid（17684 / 14116）同时跑 ——
+//      两次 DLL_PROCESS_ATTACH 各建了一个工作线程，PIN 之后两个都活着，
+//      于是巡逻指令被重复下达、下达/巡逻计数各算两遍。
+//      做法：加一次性标志 g_worker_started，用 InterlockedExchange 抢，
+//            只有第一个 ATTACH 能建线程，后来的只写一行「跳过重复创建」。
+//      交付包同时精简为 4 个文件（CMakeLists.txt / .cpp / .inj / .ini）。
 //
 //  v0.3.18 改用 _beginthreadex 创建线程：
 //      前三版的实机日志一直是「有 load:、没有 thread-boot:」。
@@ -169,6 +177,7 @@ static volatile LONG g_paused = 0;   // F9 暂停/继续
 static DWORD g_lastStep = 0;         // 上次逻辑步进的时间戳
 static volatile LONG g_kick = 0;     // 心跳计数器（BeatOnce 走 InterlockedExchange，必须是 LONG）
 static HANDLE g_thread = nullptr;    // 工作线程句柄（v0.3.14：不依赖 hook 也能跑）
+static volatile LONG g_worker_started = 0;  // v0.3.19：单实例保护，只允许建一个工作线程
 
 static const int kCellW = 128;       // 地图宽 128 格（cell = y*128 + x）
 static const int kLepton = 256;      // 每格 256 lepton
@@ -952,7 +961,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.3.18 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.3.19 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -994,18 +1003,28 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         // 线程可能在真正进入 WorkerThread 之前就崩掉 —— 这正是 v0.3.14 ~ v0.3.17
         // 一路「有 load:、没有 thread-boot:」最可能的解释之一。
         // _beginthreadex 会先把这个线程的 CRT 数据准备好，再交给 CreateThread。
-        unsigned threadId = 0;
-        uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
-        if (th) {
-            g_thread = (HANDLE)th;
-            char buf[256];
-            std::snprintf(buf, sizeof(buf),
-                          "load: 工作线程已创建（_beginthreadex, tid=%u），3 秒后开始工作（不依赖 hook）",
-                          threadId);
-            RawLog(buf);
-            RawLog("load: 线程第一句会写 thread-boot:；若始终没有这一行，说明线程没能执行");
+        //
+        // v0.3.19：加单实例保护。
+        // 实机日志里两个 tid（17684 / 14116）同时跑、每行都写两遍 —— 说明两次
+        // DLL_PROCESS_ATTACH 各建了一个线程，PIN 之后两个都活着，于是巡逻指令
+        // 被重复下达、下达/巡逻计数各算两遍。
+        // InterlockedExchange 抢一个一次性标志：只有第一个 ATTACH 能建线程。
+        if (InterlockedExchange(&g_worker_started, 1) != 0) {
+            RawLog("load: 已有工作线程在跑，跳过重复创建（v0.3.19 单实例保护）");
         } else {
-            RawLog("load: _beginthreadex 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
+            unsigned threadId = 0;
+            uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
+            if (th) {
+                g_thread = (HANDLE)th;
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "load: 工作线程已创建（_beginthreadex, tid=%u），3 秒后开始工作（不依赖 hook）",
+                              threadId);
+                RawLog(buf);
+                RawLog("load: 线程第一句会写 thread-boot:；若始终没有这一行，说明线程没能执行");
+            } else {
+                RawLog("load: _beginthreadex 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
+            }
         }
 #else
         RawLog("load: 工作线程已按编译开关关闭（AUTOCRATE_USE_THREAD=0），只靠 hook 驱动");
