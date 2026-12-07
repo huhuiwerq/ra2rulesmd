@@ -1,11 +1,31 @@
-// AutoCrateHook.cpp  v0.8.2  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.8.4  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.8.2
+//  ★ 版本标记：v0.8.4
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.8.2” 开头
-//       · 日志里出现 exports: 行（自报导出表，不用 dumpbin）
-//       · 日志里出现 units #N: 行（不填地址也能看出哪些坦克被选中）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.8.4” 开头
+//       · 日志里出现 rebase: 行（主模块基址 + delta + 换算后的地址）
+//       · 日志里出现 mainmod: 行（两种地址各读一次字节）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.8.4 把「地址基准错位」从诊断变成生效：
+//      v0.8.2 日志里，四个绝对 VA 同时失效 ——
+//        0x004D9427 是 COMMIT + PAGE_READWRITE + 全零（代码页不该如此）
+//        map_obj / select / crate 三个槽全是 RESERVE（未提交）
+//      失效方式完全一致，说明是同一个根因：exe 没加载在 0x400000。
+//      于是新增 delta = GetModuleHandleA(nullptr) - 0x400000，
+//      Reb() 对所有「exe 映像内静态 VA」统一加 delta；delta=0 时原样返回，零回归。
+//      [game] rebase = 1 控制开关；[tank] addr 是堆地址，永不换算。
+//
+//  v0.8.3 追查「hook 装不上」的地址基准问题：
+//      v0.8.2 实机日志已经拿到两个关键事实：
+//        ① syringe.log 出现 Recognized DLL: "AutoCrateHook.dll"（DllMain 极简化有效）
+//        ② exports: AutoCrate_Tick=有（导出名没问题）
+//      但 0x4D9427 处 State=COMMIT、Protect=0x4（PAGE_READWRITE）、内容全零 ——
+//      代码页不可能是可读写。静态分析确认该 VA 是 `E8 C4 44 23 00`（call 0x70D8F0），
+//      所以唯一解释是 exe 未加载在 0x400000（被 ASLR 重定位），Syringe 按 exe 头的
+//      ImageBase 算出的 hook 地址整体错位。
+//      新增 LogMainModuleBase()：读主模块真实基址，按 RVA(0xD9427) 换算真实地址，
+//      两种位置各读一次，并直接把「.inj 应该写的那一行」算出来写进日志。
 //
 //  v0.8.2 只加一处保险：
 //      给 LogSelfExports 补前置声明。核对后它本来就「定义 460 / 调用 1728」顺序正确，
@@ -508,6 +528,98 @@ static void LogSelfExports() {
     }
 }
 
+// v0.8.4：地址重定位（rebase）。
+//
+// v0.8.2 实机日志给了三个同时出现的症状：
+//   addr(thread-start): 0x004D9427 State=COMMIT Protect=0x4    ← 代码页却是 READWRITE
+//   addr(thread-start): 前 16 字节 00000000 00000000 ...        ← 全零
+//   addr(map_obj) / addr(select) / addr(crate+0x15C/0x158/0x170) 全部 State=RESERVE
+// 前两个说明该 VA 处不是 gamemd.exe 的 .text（静态分析确认那里应是 E8 C4 44 23 00），
+// 后一组说明三个社区偏移也同样落在一块未提交的内存上。
+// 四个绝对 VA 一起失效、且失效方式一致 —— 同一个根因：exe 没加载在 0x400000。
+//
+// 所以这里不只诊断，直接把 delta = 真实基址 - 0x400000 记下来，供 Reb() 统一换算。
+// delta 为 0（exe 确实在 0x400000）时 Reb() 原样返回，行为与之前完全一致，零回归。
+static volatile LONG g_addrDelta = 0;   // 真实 base - 0x400000（有符号）
+static volatile LONG g_deltaReady = 0;  // 1 = 已算过
+
+// 把「exe 内的静态 VA」换算到本次运行的真实地址。
+// 注意：只用于 exe 映像内的全局槽（map_obj / select_addr / crate 槽）。
+// 堆上对象地址（如 CE 标定出来的 [tank] addr）是运行时地址，不能加 delta。
+static std::uint32_t Reb(std::uint32_t a) {
+    if (!a) return 0;
+    return (std::uint32_t)((std::intptr_t)a + (std::intptr_t)g_addrDelta);
+}
+
+// v0.8.3：确认 gamemd.exe 的真实加载基址，并给出 .inj 应该写的地址。
+//
+// 决定性证据（v0.8.2 实机日志）：
+//   addr(thread-start): 0x004D9427 State=COMMIT Protect=0x4   ← PAGE_READWRITE
+//   addr(thread-start): 前 16 字节 00000000 00000000 ...       ← 全零
+// 代码页不可能是可读写、更不可能全零。静态分析已确认 0x4D9427 是
+// `E8 C4 44 23 00`（call 0x70D8F0），所以唯一解释是：该 VA 处不是 gamemd.exe 的
+// .text —— exe 没加载在 0x400000（被 ASLR 重定位）。而 Syringe 按 exe 头里的
+// ImageBase(0x400000) 计算 hook 地址，于是整体错位，.inj 装到了别处或写坏。
+//
+// 这里把主模块基址读出来，并按 RVA 换算真实地址，两种位置各读一次：
+//   旧地址有原版字节  → 地址没错，问题在别处
+//   真实地址有原版字节 → 结论：把 .inj 那一行改成 base+RVA
+// v0.8.4：顺带把 delta 写入 g_addrDelta（若 EnsureRebase 尚未算过），
+//         并把 map_obj 换算后的地址一起打出来 —— 一次实机就能同时验证 hook 与箱位。
+static void LogMainModuleBase() {
+    __try {
+        const std::uintptr_t base = (std::uintptr_t)GetModuleHandleA(nullptr);
+        const std::uintptr_t kVa = 0x004D9427;          // .inj 里写的地址
+        const std::uintptr_t kImageBase = 0x00400000;   // exe 头里的 ImageBase
+        const std::uintptr_t rva = kVa - kImageBase;    // 0x000D9427
+        const std::uintptr_t realVa = base + rva;
+
+        if (!g_deltaReady) {
+            g_addrDelta = (LONG)((std::intptr_t)base - (std::intptr_t)kImageBase);
+            InterlockedExchange(&g_deltaReady, 1);
+        }
+
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "mainmod: base=0x%08X（exe 头 ImageBase=0x00400000，%s）",
+                      (unsigned)base, base == kImageBase ? "一致" : "不一致 → 已被重定位");
+        RawLog(buf);
+
+        std::uint32_t w1 = 0, w2 = 0;
+        SIZE_T g1 = 0, g2 = 0;
+        const bool ok1 = ReadProcessMemory(GetCurrentProcess(), (LPCVOID)kVa, &w1, 4, &g1) && g1 == 4;
+        const bool ok2 = ReadProcessMemory(GetCurrentProcess(), (LPCVOID)realVa, &w2, 4, &g2) && g2 == 4;
+        std::snprintf(buf, sizeof(buf),
+                      "mainmod: 0x%08X(.inj 地址)=%s %08X | 0x%08X(base+RVA 0x%X)=%s %08X"
+                      "（原版应为 E8 C4 44 23 00）",
+                      (unsigned)kVa, ok1 ? "ok" : "读失败", ok1 ? w1 : 0u,
+                      (unsigned)realVa, (unsigned)rva,
+                      ok2 ? "ok" : "读失败", ok2 ? w2 : 0u);
+        RawLog(buf);
+
+        if (base != kImageBase) {
+            if (ok2 && w2 == 0x2344C4E8u) {
+                std::snprintf(buf, sizeof(buf),
+                              "mainmod: 结论 —— 真实代码在 base+RVA。请把 .inj 那一行改成："
+                              "%X=AutoCrate_Tick,5",
+                              (unsigned)realVa);
+            } else if (ok1 && w1 == 0x2344C4E8u) {
+                std::snprintf(buf, sizeof(buf),
+                              "mainmod: 结论 —— 旧地址 0x%08X 处有原版字节，地址没错；"
+                              "hook 装不上另有原因（看 syringe.log 的 Done 数字）",
+                              (unsigned)kVa);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                              "mainmod: 两个位置都不是原版字节 —— exe 可能不是静态分析那份，"
+                              "需要重新对 gamemd.exe 反汇编定位这个 call");
+            }
+            RawLog(buf);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        RawLog("mainmod: 读主模块信息时异常（已吞掉，不影响游戏）");
+    }
+}
+
 static void Log(const char* fmt, ...) {
     char buf[900];
     va_list ap;
@@ -627,6 +739,9 @@ struct Cfg {
     int mapW = 512;
     int mapH = 512;
     bool mapObjIsPtr = false;          // 1 = map_obj 是存放对象指针的槽（默认 0 = 对象本体）
+    // v0.8.4：exe 被 ASLR 重定位时，exe 内所有静态 VA 都要加 delta = 真实 base - 0x400000。
+    // 1 = 自动换算（默认）；0 = 用 ini 里的原值（想手工填绝对地址时用）。
+    bool rebaseEnable = true;
 
     // [hook]
     std::uint32_t resumeAddr = 0x004D942C;
@@ -761,6 +876,7 @@ static bool LoadCfg(Cfg& c) {
     c.crateSlots = (int)IniNum("map", "crate_slots", c.crateSlots);
     c.crateScanMs = (int)IniNum("map", "crate_scan_ms", c.crateScanMs);
     c.mapObjIsPtr = IniFlag("map", "map_obj_is_ptr", c.mapObjIsPtr);
+    c.rebaseEnable = IniFlag("game", "rebase", c.rebaseEnable);
     c.mapW = (int)IniNum("map", "map_w", c.mapW);
     c.mapH = (int)IniNum("map", "map_h", c.mapH);
     if (c.mapW < 16) c.mapW = 16;
@@ -800,6 +916,28 @@ static bool LoadCfg(Cfg& c) {
 }
 
 static Cfg g_cfg;
+
+// v0.8.4：算出 delta 并落一行日志。幂等；rebase=off 时 delta 恒为 0。
+// 必须在 LoadCfg 之后调用（要读 g_cfg.rebaseEnable），必须在任何 Reb() 使用之前。
+static void EnsureRebase() {
+    if (InterlockedCompareExchange(&g_deltaReady, 1, 0) != 0) return;
+
+    const std::uintptr_t base = (std::uintptr_t)GetModuleHandleA(nullptr);
+    const std::intptr_t delta = (std::intptr_t)base - (std::intptr_t)0x400000;
+    g_addrDelta = g_cfg.rebaseEnable ? (LONG)delta : 0;
+
+    char buf[300];
+    std::snprintf(buf, sizeof(buf),
+                  "rebase: base=0x%08X delta=%s%X（%s）| map_obj 0x%08X → 0x%08X | select 0x%08X → 0x%08X",
+                  (unsigned)base, delta < 0 ? "-" : "+",
+                  (unsigned)(delta < 0 ? -delta : delta),
+                  !g_cfg.rebaseEnable ? "rebase=off，用原值"
+                                      : (delta == 0 ? "base 就是 0x400000，无需换算"
+                                                    : "已重定位，全部静态 VA 按 delta 换算"),
+                  g_cfg.mapObj, Reb(g_cfg.mapObj),
+                  g_cfg.selectAddr, Reb(g_cfg.selectAddr));
+    RawLog(buf);
+}
 
 // v0.6.2：ActiveTankAddr 的实现挪到 g_cfg 之后 —— 它要读 g_cfg.tankAddr，
 // 原来定义在 g_cfg 之前，MSVC 报 C2065: 'g_cfg': undeclared identifier。
@@ -872,10 +1010,11 @@ static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
 
     // v0.6.0（建议 3）：只用一个基底。map_obj 的 vtable 字段被当成第二个 base 只会引入误报；
     // 确实是指针槽时用 map_obj_is_ptr=1 显式切换。
-    std::uint32_t base = g_cfg.mapObj;
+    // v0.8.4：map_obj 是 exe 映像内的静态槽，按 rebase 换算后再读
+    std::uint32_t base = Reb(g_cfg.mapObj);
     if (g_cfg.mapObjIsPtr) {
         std::uint32_t ptr = 0;
-        if (!SafeRead32(g_cfg.mapObj, &ptr) || !ptr) {
+        if (!SafeRead32(Reb(g_cfg.mapObj), &ptr) || !ptr) {
             reason = "map_obj 指针槽不可读";
             return false;
         }
@@ -1296,7 +1435,7 @@ static void Tick() {
 static bool IsSelectedUnit(std::uint32_t self) {
     if (!g_cfg.selectAddr) return false;
     std::uint32_t sel = 0;
-    if (!SafeRead32(g_cfg.selectAddr, &sel)) return false;
+    if (!SafeRead32(Reb(g_cfg.selectAddr), &sel)) return false;
     return sel != 0 && sel == self;
 }
 
@@ -1394,6 +1533,9 @@ static void EnsureInit() {
     g_resumeAddr = g_cfg.resumeAddr;
     g_vanillaCall = g_cfg.vanillaCall;
 
+    // v0.8.4：ini 已读，立刻算 delta —— 后面所有 addr(...) 诊断与实际读取都按它换算
+    EnsureRebase();
+
     Log("配置：半径 %d（%s）顺序 %s 巡逻 %s write %s interval %.2fs", g_cfg.radius,
         g_cfg.metric == kCheb ? "chebyshev" : (g_cfg.metric == kManhattan ? "manhattan" : "euclid"),
         g_cfg.order == 0 ? "nearest" : "list", g_cfg.patrolEnable ? "on" : "off",
@@ -1415,16 +1557,26 @@ static void EnsureInit() {
     // v0.7.3：把关键地址的页状态一次打全。实机已经出现 `diag-slot: 0087F940=~~`
     // （读失败），说明社区那套偏移未必适用于这份 Ares 3.0 的 exe ——
     // 下面这组 addr(...) 行就是判据：State=RESERVE/FREE 即该地址无效，必须标定。
+    // v0.8.4：原值 与 rebase 后 各打一次 —— 哪一组是 COMMIT，哪一组就是对的地址
     LogAddrState("map_obj", g_cfg.mapObj);
+    if (Reb(g_cfg.mapObj) != g_cfg.mapObj) LogAddrState("map_obj@rebase", Reb(g_cfg.mapObj));
     LogAddrState("select", g_cfg.selectAddr);
+    if (Reb(g_cfg.selectAddr) != g_cfg.selectAddr) LogAddrState("select@rebase", Reb(g_cfg.selectAddr));
     if (!g_cfg.crateOffCands.empty()) {
         for (std::size_t i = 0; i < g_cfg.crateOffCands.size(); ++i) {
             char tag[40];
             std::snprintf(tag, sizeof(tag), "crate+0x%X", (unsigned)g_cfg.crateOffCands[i]);
             LogAddrState(tag, g_cfg.mapObj + (std::uint32_t)g_cfg.crateOffCands[i]);
+            if (Reb(g_cfg.mapObj) != g_cfg.mapObj) {
+                char tag2[48];
+                std::snprintf(tag2, sizeof(tag2), "crate+0x%X@rebase", (unsigned)g_cfg.crateOffCands[i]);
+                LogAddrState(tag2, Reb(g_cfg.mapObj + (std::uint32_t)g_cfg.crateOffCands[i]));
+            }
         }
     } else {
         LogAddrState("crate(单值)", g_cfg.mapObj + (std::uint32_t)g_cfg.crateOff);
+        if (Reb(g_cfg.mapObj) != g_cfg.mapObj)
+            LogAddrState("crate(单值)@rebase", Reb(g_cfg.mapObj + (std::uint32_t)g_cfg.crateOff));
     }
     if (g_cfg.tankAddr) LogAddrState("tank", g_cfg.tankAddr);
 }
@@ -1710,7 +1862,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.8.2 已进入 gamemd.exe 进程（线程已接管，DllMain 保持最轻）");
+    RawLog("load: AutoCrateHook v0.8.4 已进入 gamemd.exe 进程（线程已接管，DllMain 保持最轻）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -1738,7 +1890,10 @@ static bool ThreadPrologue() {
     // 5) 先自报导出表：确认 .inj 里那个名字到底存不存在（hook 装不上的高频原因）
     LogSelfExports();
 
-    // 6) hook 现场：若 Syringe 已应用 .inj，0x4D9427 此刻应已被改写
+    // 6) 主模块基址 + 真实代码地址（v0.8.3：判断 exe 是否被重定位）
+    LogMainModuleBase();
+
+    // 7) hook 现场：若 Syringe 已应用 .inj，0x4D9427 此刻应已被改写
     LogHookState("thread-start");
     return true;
 }
