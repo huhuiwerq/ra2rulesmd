@@ -1,12 +1,62 @@
-// AutoCrateHook.cpp  v0.4.1  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.6.1  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.4.1
+//  ★ 版本标记：v0.6.1
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.4.1” 开头
-//       · 文件大小约 57 KB（v0.3.3 ~ v0.4.0 的文件都比它小）
-//       · 日志里会出现 “mouse:” 行（v0.4.0 起才有；v0.4.1 起即使 ini 里
-//         没写 mode / [mouse] 段也默认走鼠标，不再被 write=0 挡住）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.6.1” 开头
+//       · 全文没有 dest_off / mission_off 写字段（下发只走 MoveTo 虚函数）
+//       · 全文没有任何鼠标/键盘注入调用
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.6.1 两处修复（自锁 + dump 刷屏）：
+//      ① CheckGuard 的「解除」条件加入「自己下发的移动」排除：MoveTo 会把 mission
+//         变成 Move(2)/QMove(3)，旧逻辑把它当玩家取消警戒，于是第一单下达后立刻自关。
+//         现在 target.active / patrol.active 成立且 mission ∈ {2,3} 时不清 guardActive。
+//      ② mission_off 未标定时的候选 dump 只对「当前选中单位」执行，并做 2 秒限流，
+//         否则一进地图就按单位逐个打 8 行，日志会爆。
+//
+//  v0.6.0 按用户 code review 落实 8 项（P0-1..3 + 建议 1..8）：
+//      P0-1 下发方式：SendMove 原先把「格索引 y*W+x」写进 Destination 字段，
+//           而该字段是 CoordStruct*，引擎会当指针解引用 → 不动或直接 IE。
+//           现改为调 UnitClass::MoveTo 虚函数（vtable + moveto_vt_off，默认 0x4FC），
+//           参数 CoordStruct{(x<<8)+128, (y<<8)+128, 0}；dest_off/mission_off 删除。
+//      P0-2 双驱动：AUTOCRATE_USE_THREAD 默认改 0，并给 StepIfDue 加步进锁，
+//           即便线程与 hook 同时跑也只允许一个进入 Tick。
+//      P0-3 敌方误接管：新增 require_selected，用 select_addr（默认 0x0087F900）
+//           里的「当前选中对象」做准入，敌方单位进警戒不会被接管。
+//      建议 1 mission_off 候选 dump 从 +0x20~+0x38 扩到 +0x00~+0x100。
+//      建议 2 箱子打分要求坐标在地图内，且连续两拍一致才缓存。
+//      建议 3 去掉第二个 base（map_obj 的 vtable 字段），改 map_obj_is_ptr 显式切换。
+//      建议 4 地图宽高可配（map_w/map_h），不再写死 128 宽导致串格。
+//      建议 5 删掉旧链式读箱兜底（base=0x0087F940 那条链结构已知不对）。
+//      建议 6/7 hook 回调：先补调原函数再跑自己的逻辑；嵌套时仍补调；EAX 直接取返回值。
+//      建议 8 日志里的版本字符串统一到 v0.6.0。
+//
+//  v0.5.1 两件事：① 彻底删除模拟鼠标；② 箱子改从 MapClass 槽位读
+//      ① 用户明确要求「任何环节不需要模拟鼠标」。v0.4.x 那套
+//         模拟鼠标（格坐标换算 + 键盘鼠标注入）的实现整段删除，不再有「默认关」
+//         这种半吊子状态 —— 代码里不存在鼠标模拟，下发只剩写内存字段一条路。
+//      ② 用户同时提供了 GrizzlyCrateBot.cpp，里面给出箱子的真实结构：
+//         箱子在 MapClass（0x0087F7E8）的槽位数组，候选偏移 0x15C/0x158/0x170，
+//         stride 0x10，槽内 +0x0C 是格坐标（低 16 位 x、高 16 位 y，0xFFFFFFFF 空槽）。
+//         这解释了为什么此前 0x0087F940 那条「链」永远读出 0 个箱子 —— 结构不对。
+//         现在 ReadCrates 先读 MapClass 槽位，读不到才退回旧的链式读法。
+//
+//  v0.5.0 改回「手动警戒触发」，并按用户要求停用模拟鼠标
+//      用户原话要点：不要模拟鼠标；在游戏中选中坦克、手动按警戒，这辆坦克才去捡箱；
+//      警戒是手动操作，进入后除非手动取消就一直捡；程序顺序 = 收到警戒指令 →
+//      判断是否指定坦克 → 是则进入捡箱任务。
+//
+//      实现：
+//        ① 警戒检测挂在已有的 hook 落点 0x004D9427（Mission_Enter 空闲分支）。
+//           参考插件 BoardingDistance 正是挂这里，回调里的 R->ESI() 就是单位对象
+//           —— 也就是说「坦克对象地址」由 hook 直接给出，不需要在 ini 里填。
+//        ② 读该单位 + [trigger] mission_off 的任务号；命中 guard_values
+//           （默认 5 = Guard、11 = AreaGuard）即判定为「进入警戒」，
+//           写日志 guard: 并置 g_guardActive；任务号离开这两个值即判定「解除警戒」。
+//        ③ 只有 g_guardActive 为真时 Tick 才干活（未警戒什么都不做）。
+//        ④ [tank] addr 若填了，则要求触发单位必须等于它（require_tank = 1）；
+//           留 0 则用 hook 给的那个单位。
+//        ⑤ 模拟鼠标改为默认停用：exec.mode = memory，[mouse] enable = 0。
 //
 //  v0.4.1 修「鼠标一次都没点」：
 //      实机日志（10:31:11）里 `write=0` 出现 16 次、`mouse:` 出现 0 次，
@@ -126,8 +176,10 @@
 
 // 是否用工作线程驱动逻辑。默认 1；若游戏仍起不来，编译时加 -DAUTOCRATE_USE_THREAD=0
 // 退回「只靠 hook」的模式（此时必须在游戏目录放好 AutoCrateHook.dll.inj）。
+// v0.6.0：默认关闭工作线程 —— P0-2。hook 驱动已实测可用（日志有 hb:），
+// 线程与 hook 同时调 StepIfDue 会双重下达、互踩 g_bot。只在调试时才显式打开。
 #ifndef AUTOCRATE_USE_THREAD
-#  define AUTOCRATE_USE_THREAD 1
+#  define AUTOCRATE_USE_THREAD 0
 #endif
 
 #define WIN32_LEAN_AND_MEAN
@@ -219,7 +271,21 @@ static volatile LONG g_kick = 0;     // 心跳计数器（BeatOnce 走 Interlock
 static HANDLE g_thread = nullptr;    // 工作线程句柄（v0.3.14：不依赖 hook 也能跑）
 static volatile LONG g_worker_started = 0;  // v0.3.19：单实例保护，只允许建一个工作线程
 
-static const int kCellW = 128;       // 地图宽 128 格（cell = y*128 + x）
+// v0.5.0：警戒触发状态。hook 回调每次都会带单位对象（ESI），
+// 命中警戒任务就记下来，Tick 只在这个状态为真时干活。
+static volatile LONG g_guardActive = 0;    // 1 = 已检测到警戒，允许捡箱
+static volatile LONG g_guardUnit = 0;      // 触发警戒的单位对象地址（32 位进程，LONG 装得下）
+
+// 当前要操作的坦克地址：优先用 hook 给的警戒单位，其次才用 ini 里手填的
+static std::uint32_t ActiveTankAddr() {
+    const std::uint32_t g = (std::uint32_t)InterlockedCompareExchange(&g_guardUnit, 0, 0);
+    return g ? g : g_cfg.tankAddr;
+}
+
+// v0.6.0：地图宽高改为可配（原来写死 128，地图比 128 宽时会串格）。
+// 只要 g_mapW >= 实际地图宽度，cell = y*g_mapW + x 就是唯一编码；宁大不宁小。
+static int g_mapW = 512;
+static int g_mapH = 512;
 static const int kLepton = 256;      // 每格 256 lepton
 
 // hook 落点：ini 里可改，默认对应 AutoCrateHook.dll.inj 那一行
@@ -228,11 +294,11 @@ static std::uint32_t g_vanillaCall = 0x0070D8F0; // 被覆盖掉的 call，回�
 
 using Pos = std::pair<int, int>;
 
-inline int XyCell(int x, int y) { return y * kCellW + x; }
-inline Pos CellXy(int cell) { return Pos(cell % kCellW, cell / kCellW); }
+inline int XyCell(int x, int y) { return y * g_mapW + x; }
+inline Pos CellXy(int cell) { return Pos(cell % g_mapW, cell / g_mapW); }
 inline int LeptonToCell(std::uint32_t v) { return (int)(v / (std::uint32_t)kLepton); }
 inline bool ValidXy(Pos p) {
-    return p.first >= 0 && p.first < kCellW && p.second >= 0 && p.second < kCellW;
+    return p.first >= 0 && p.first < g_mapW && p.second >= 0 && p.second < g_mapH;
 }
 
 // ============================================================
@@ -302,15 +368,8 @@ static bool SafeRead32(std::uint32_t addr, std::uint32_t* out) {
     }
 }
 
-static bool SafeWrite32(std::uint32_t addr, std::uint32_t value) {
-    if (!addr) return false;
-    __try {
-        *(volatile std::uint32_t*)(std::uintptr_t)addr = value;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
+// v0.6.0：写内存字段的实现整段删除 —— 下发只走 MoveTo 虚函数，
+// 留着没有调用者的 static 函数只会让编译器报 C4505。
 
 // ============================================================
 // 配置：GetPrivateProfileStringA / IntA 读 AutoCrateHook.ini（唯一生效的配置文件）
@@ -355,31 +414,37 @@ struct Cfg {
     double patrolPauseSec = 1.0;
 
     // [exec]
-    int destOff = 0;
-    int missionOff = 0;
-    int mission = 2;
-    bool write = false;
+    // v0.6.0：dest_off / mission_off 两条「写字段」路径已删除（P0-1）。
+    //   原因：Destination 在对象里是 CoordStruct*，不是格索引；把 y*W+x 写进指针字段，
+    //   引擎下一秒就把它当地址解引用 → 不动或直接 IE。
+    //   现在唯一下发路径是 UnitClass::MoveTo 虚函数（vtable + moveto_vt_off）。
+    int execVtOff = 0x4FC;             // vtable 中 MoveTo 的槽偏移（GrizzlyCrateBot 实测）
+    bool write = false;                // 1 = 真的下达；先确认虚表偏移正确再开
     double intervalSec = 0.4;
 
-    // [exec] 执行器模式（v0.4.0；v0.4.1 起缺省就是 mouse）
-    std::string execMode = "mouse";    // memory = 写内存字段 / mouse = 右键点击
+    // [trigger] 警戒触发（v0.5.0，v0.6.0 加选中校验）
+    int guardOff = 0;                  // 单位「当前任务」字段偏移，必须标定
+    int guardValA = 5;                 // Mission = Guard
+    int guardValB = 11;                // Mission = AreaGuard
+    bool requireTank = false;          // 1 = 触发单位必须等于 [tank] addr
+    // v0.6.0（P0-3）：Mission_Enter 对所有阵营都触发，敌方 AI 单位按警戒也会被接管。
+    // 用「当前选中对象」做准入门槛：只有你自己框选的那辆才算，连 tank.addr 都不用填。
+    std::uint32_t selectAddr = 0x0087F900;  // 很可能是「当前选中对象」的全局槽
+    bool requireSelected = true;            // 1 = 触发单位必须等于 select_addr 里的值
 
-    // [mouse] 格子 → 屏幕像素的换算（v0.4.0）
-    int tileW = 60;                    // 每格宽（像素），YR 等距投影标准 60x30
-    int tileH = 30;                    // 每格高（像素）
-    int anchorCellX = 0;               // 标定用：已知格的格坐标
-    int anchorCellY = 0;
-    int anchorScreenX = 0;             // 标定用：该格在屏幕上的像素位置
-    int anchorScreenY = 0;
-    bool mouseReturnCenter = true;     // 点完把鼠标送回窗口中心，避免贴着边缘滚动画面
-    int clickHoldMs = 30;              // 按下到抬起的间隔（毫秒）
-    bool mouseEnable = true;           // v0.4.1：鼠标下发的独立开关（不再受 [exec] write 约束）
-    bool anchorGuessed = false;        // v0.4.1：锚点是否为兜底默认值
-
-    // [guard] 警戒命令（v0.4.0）
-    bool guardEnable = true;           // 是否发警戒键
-    int guardKey = 'G';                // 警戒键（虚拟键码，默认 G=0x47）
-    bool guardEvery = true;            // true = 每次下发前都发一次；false = 只发一次
+    // [map] 箱子槽位（v0.5.1，结构来自用户提供的 GrizzlyCrateBot 实测）
+    std::uint32_t mapObj = 0x0087F7E8; // MapClass 对象本体（不是指针槽）
+    int crateOff = 0x15C;              // 箱子数组偏移
+    int crateStride = 0x10;            // 每个槽位跨度
+    int crateCellOff = 0x0C;           // 槽内格坐标偏移（u32 低 16 位 x、高 16 位 y）
+    int crateSlots = 0x100;            // 槽位个数
+    int crateScanMs = 0;               // 0 = 每次都读；>0 = 按毫秒节流自动扫偏移
+    std::vector<int> crateOffCands;    // v0.5.2：候选偏移列表（空 = 只用 crate_off 单值）
+    // v0.6.0（建议 4）：地图实际宽高。cell = y*map_w + x，写死 128 会在大地图上串格。
+    // 只要配置值 >= 实际宽高就不会串格，宁大不宁小；填错只会让编号变稀疏，不会读错格子。
+    int mapW = 512;
+    int mapH = 512;
+    bool mapObjIsPtr = false;          // 1 = map_obj 是存放对象指针的槽（默认 0 = 对象本体）
 
     // [hook]
     std::uint32_t resumeAddr = 0x004D942C;
@@ -398,6 +463,27 @@ static std::string IniStr(const char* sec, const char* key, const char* def) {
     char buf[512] = {0};
     GetPrivateProfileStringA(sec, key, def, buf, sizeof(buf), g_iniPath);
     return std::string(buf);
+}
+
+// v0.5.2：解析 "0x15C" / "15C" / "348" 这类整数（兼容十六进制前缀），零库依赖
+static int ParseIntAuto(const std::string& t) {
+    if (t.empty()) return 0;
+    if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+        int v = 0;
+        for (size_t i = 2; i < t.size(); ++i) {
+            const char ch = t[i];
+            int d;
+            if (ch >= '0' && ch <= '9') d = ch - '0';
+            else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+            else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
+            else break;
+            v = v * 16 + d;
+        }
+        return v;
+    }
+    int v = 0;
+    for (size_t i = 0; i < t.size() && t[i] >= '0' && t[i] <= '9'; ++i) v = v * 10 + (t[i] - '0');
+    return v;
 }
 
 static long IniNum(const char* sec, const char* key, long def) {
@@ -472,48 +558,48 @@ static bool LoadCfg(Cfg& c) {
     c.patrolAvoidBack = IniFlag("patrol", "avoid_backtrack", c.patrolAvoidBack);
     c.patrolPauseSec = IniDbl("patrol", "pause", c.patrolPauseSec);
 
-    c.destOff = (int)IniNum("exec", "dest_off", c.destOff);
-    c.missionOff = (int)IniNum("exec", "mission_off", c.missionOff);
-    c.mission = (int)IniNum("exec", "mission", c.mission);
+    c.execVtOff = (int)IniNum("exec", "moveto_vt_off", c.execVtOff);
     c.write = IniFlag("exec", "write", c.write);
     c.intervalSec = IniDbl("exec", "interval", c.intervalSec);
 
-    // v0.4.0：[exec] mode / [mouse] / [guard]
-    {
-        std::string m = IniStr("exec", "mode", "memory");
-        for (char& ch : m)
-            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-        c.execMode = (m == "mouse") ? "mouse" : "memory";
-    }
-    c.tileW = (int)IniNum("mouse", "tile_w", c.tileW);
-    c.tileH = (int)IniNum("mouse", "tile_h", c.tileH);
-    c.anchorCellX = (int)IniNum("mouse", "anchor_cell_x", c.anchorCellX);
-    c.anchorCellY = (int)IniNum("mouse", "anchor_cell_y", c.anchorCellY);
-    c.anchorScreenX = (int)IniNum("mouse", "anchor_screen_x", c.anchorScreenX);
-    c.anchorScreenY = (int)IniNum("mouse", "anchor_screen_y", c.anchorScreenY);
-    c.mouseReturnCenter = IniFlag("mouse", "return_center", c.mouseReturnCenter);
-    c.clickHoldMs = (int)IniNum("mouse", "click_hold_ms", c.clickHoldMs);
-    c.mouseEnable = IniFlag("mouse", "enable", c.mouseEnable);
+    // v0.5.0：[trigger] 警戒触发
+    c.guardOff = (int)IniNum("trigger", "mission_off", c.guardOff);
+    c.guardValA = (int)IniNum("trigger", "guard_val_a", c.guardValA);
+    c.guardValB = (int)IniNum("trigger", "guard_val_b", c.guardValB);
+    c.requireTank = IniFlag("trigger", "require_tank", c.requireTank);
+    c.selectAddr = (std::uint32_t)IniNum("trigger", "select_addr", (long)c.selectAddr);
+    c.requireSelected = IniFlag("trigger", "require_selected", c.requireSelected);
 
-    // v0.4.1 兜底：ini 是旧版（没有 [mouse] 段）时 anchor_screen 全 0，
-    // 先按「屏幕中心 ↔ anchor_cell」猜一个，并明确告知用户位置可能偏。
-    if (c.anchorScreenX == 0 && c.anchorScreenY == 0) {
-        const int sw = GetSystemMetrics(SM_CXSCREEN);
-        const int sh = GetSystemMetrics(SM_CYSCREEN);
-        c.anchorScreenX = sw / 2;
-        c.anchorScreenY = sh / 2;
-        c.anchorGuessed = true;
-        Log("mouse: 锚点未标定，暂用「屏幕中心(%d,%d) ↔ 格(%d,%d)」—— 点击位置可能偏，按 ini 的 [mouse] 说明标一次即可",
-            c.anchorScreenX, c.anchorScreenY, c.anchorCellX, c.anchorCellY);
-    }
-    if (c.execMode == "mouse")
-        Log("mouse: 下发方式 = 鼠标右键点击（独立开关 enable=%d，不受 [exec] write 影响）；请确保已选中坦克且游戏窗口在前台",
-            c.mouseEnable ? 1 : 0);
-    c.guardEnable = IniFlag("guard", "enable", c.guardEnable);
-    c.guardEvery = IniFlag("guard", "every_time", c.guardEvery);
+    // v0.5.1：[map] 箱子槽位（结构来自 GrizzlyCrateBot 实测）
+    c.mapObj = (std::uint32_t)IniNum("map", "map_obj", (long)c.mapObj);
+    c.crateOff = (int)IniNum("map", "crate_off", c.crateOff);
+    c.crateStride = (int)IniNum("map", "crate_stride", c.crateStride);
+    c.crateCellOff = (int)IniNum("map", "crate_cell_off", c.crateCellOff);
+    c.crateSlots = (int)IniNum("map", "crate_slots", c.crateSlots);
+    c.crateScanMs = (int)IniNum("map", "crate_scan_ms", c.crateScanMs);
+    c.mapObjIsPtr = IniFlag("map", "map_obj_is_ptr", c.mapObjIsPtr);
+    c.mapW = (int)IniNum("map", "map_w", c.mapW);
+    c.mapH = (int)IniNum("map", "map_h", c.mapH);
+    if (c.mapW < 16) c.mapW = 16;
+    if (c.mapH < 16) c.mapH = 16;
+    g_mapW = c.mapW;
+    g_mapH = c.mapH;
+
+    // v0.5.2：候选偏移列表（逗号/空格分隔），空则只用 crate_off 单值
+    c.crateOffCands.clear();
     {
-        const long gk = IniNum("guard", "key", (long)c.guardKey);
-        if (gk > 0 && gk < 256) c.guardKey = (int)gk;
+        const std::string offsStr = IniStr("map", "crate_offs", "");
+        size_t i = 0;
+        while (i < offsStr.size() && c.crateOffCands.size() < 4) {
+            while (i < offsStr.size() &&
+                   (offsStr[i] == ' ' || offsStr[i] == '\t' || offsStr[i] == ',')) ++i;
+            if (i >= offsStr.size()) break;
+            size_t j = i;
+            while (j < offsStr.size() && offsStr[j] != ',' && offsStr[j] != ' ' && offsStr[j] != '\t') ++j;
+            const int v = ParseIntAuto(offsStr.substr(i, j - i));
+            if (v > 0) c.crateOffCands.push_back(v);
+            i = j;
+        }
     }
 
     c.resumeAddr = (std::uint32_t)IniNum("hook", "resume_addr", (long)c.resumeAddr);
@@ -541,61 +627,159 @@ struct Crate {
     int cell = -1;
 };
 
-static bool ReadCrates(std::vector<Crate>& out, std::string& reason) {
-    out.clear();
-    std::uint32_t head = 0;
-    if (!SafeRead32(g_cfg.base, &head)) {
-        reason = "指针槽不可读";
+// ============================================================
+// v0.5.1：箱子在 MapClass 的槽位数组里，不在链表里
+//
+// 依据用户提供的 GrizzlyCrateBot.cpp 实测：MapClass 对象本体 0x0087F7E8，
+// 箱子数组候选偏移 0x15C / 0x158 / 0x170，stride 0x10，
+// 槽内 +0x0C 是格坐标（u32：低 16 位 = x，高 16 位 = y，0xFFFFFFFF = 空槽），
+// 共 0x100 个槽。所以此前按「链头 + next」读永远读不到 —— 结构本身就不对。
+// ============================================================
+
+struct MapPick {
+    std::uint32_t base = 0;
+    int off = 0;
+    int valid = 0;   // 有效坐标槽数
+    int uniq = 0;    // 去重后格数
+    int dup = 0;     // 重复格数
+    int score = -1;  // 去重优先、重复扣分（GrizzlyCrateBot 的思路）
+};
+
+// 在 (base, off) 处扫一遍槽位；只有 uniq>0 才把结果写回 out
+static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapPick& pick) {
+    if (!base || off <= 0 || g_cfg.crateStride <= 0 || g_cfg.crateSlots <= 0) return false;
+    std::vector<Crate> tmp;
+    std::map<int, int> cnt;
+    for (int i = 0; i < g_cfg.crateSlots; ++i) {
+        const std::uint32_t p = base + (std::uint32_t)off +
+                                (std::uint32_t)i * (std::uint32_t)g_cfg.crateStride +
+                                (std::uint32_t)g_cfg.crateCellOff;
+        std::uint32_t v = 0;
+        if (!SafeRead32(p, &v)) continue;
+        if (v == 0xFFFFFFFFu) continue;
+        const int x = (int)(v & 0xFFFF);
+        const int y = (int)((v >> 16) & 0xFFFF);
+        if (!ValidXy(Pos(x, y))) continue;
+        const int c = XyCell(x, y);
+        ++cnt[c];
+        tmp.push_back(Crate{p, c});
+    }
+    pick.base = base;
+    pick.off = off;
+    pick.valid = (int)tmp.size();
+    pick.uniq = (int)cnt.size();
+    pick.dup = pick.valid - pick.uniq;
+    pick.score = pick.uniq * 10 - pick.dup * 5;
+    if (pick.uniq > 0) out.swap(tmp);
+    return pick.uniq > 0;
+}
+
+static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
+    if (!g_cfg.mapObj || g_cfg.crateStride <= 0 || g_cfg.crateSlots <= 0) {
+        reason = "map_obj 未配置";
         return false;
     }
-    std::map<std::uint32_t, bool> seen;
-    for (int i = 0; i < g_cfg.maxNodes; ++i) {
-        if (head == 0) {
-            reason = "next=0";
-            return true;
-        }
-        if (head < 0x00010000u || head > 0x7FFEFFFFu) {
-            reason = "next 非指针";
-            return true;
-        }
-        if (seen.count(head)) {
-            reason = "出现环";
-            return true;
-        }
-        seen[head] = true;
 
-        std::uint32_t cellRaw = 0;
-        if (g_cfg.cellMode == kPacked) {
-            if (!SafeRead32(head + (std::uint32_t)g_cfg.cellOff, &cellRaw)) {
-                reason = "节点不可读";
-                return true;
-            }
-            out.push_back(Crate{head, (int)cellRaw});
-        } else if (g_cfg.cellMode == kBytes) {
-            if (!SafeRead32(head + (std::uint32_t)g_cfg.cellOff, &cellRaw)) {
-                reason = "节点不可读";
-                return true;
-            }
-            out.push_back(Crate{head, XyCell((int)(cellRaw & 0xFF), (int)((cellRaw >> 8) & 0xFF))});
-        } else {
-            std::uint32_t xr = 0, yr = 0;
-            if (!SafeRead32(head + (std::uint32_t)g_cfg.cellOff, &xr) ||
-                !SafeRead32(head + (std::uint32_t)g_cfg.cellOff + 4, &yr)) {
-                reason = "节点不可读";
-                return true;
-            }
-            out.push_back(Crate{head, XyCell((int)xr, (int)yr)});
+    // v0.6.0（建议 3）：只用一个基底。map_obj 的 vtable 字段被当成第二个 base 只会引入误报；
+    // 确实是指针槽时用 map_obj_is_ptr=1 显式切换。
+    std::uint32_t base = g_cfg.mapObj;
+    if (g_cfg.mapObjIsPtr) {
+        std::uint32_t ptr = 0;
+        if (!SafeRead32(g_cfg.mapObj, &ptr) || !ptr) {
+            reason = "map_obj 指针槽不可读";
+            return false;
         }
-
-        std::uint32_t next = 0;
-        if (!SafeRead32(head + (std::uint32_t)g_cfg.nextOff, &next)) {
-            reason = "next 不可读";
-            return true;
-        }
-        head = next;
+        base = ptr;
     }
-    reason = "达到上限";
+
+    // 候选偏移：ini 的 crate_offs 优先，为空则退回单值 crate_off
+    std::vector<int> offs = g_cfg.crateOffCands;
+    if (offs.empty()) offs.push_back(g_cfg.crateOff);
+
+    // 稳态快速路：已确认的组合先单读一次（每 tick 只读 crate_slots 个槽）
+    static std::uint32_t s_bestBase = 0;
+    static int s_bestOff = 0;
+    if (s_bestBase && s_bestOff) {
+        MapPick p;
+        std::vector<Crate> t;
+        if (ScanMapAt(s_bestBase, s_bestOff, t, p)) {
+            out.swap(t);
+            reason = "MapClass 槽位(缓存)";
+            return true;
+        }
+        s_bestBase = 0;
+        s_bestOff = 0;
+    }
+
+    // 全量打分：遍历候选偏移，选 去重数最多、重复最少 的那组
+    MapPick best;
+    std::vector<Crate> bestOut;
+    std::string table;
+    for (size_t oi = 0; oi < offs.size(); ++oi) {
+        MapPick p;
+        std::vector<Crate> t;
+        ScanMapAt(base, offs[oi], t, p);
+        char line[128];
+        std::snprintf(line, sizeof(line), "0x%X 有效%d/去重%d/重复%d",
+                      (unsigned)offs[oi], p.valid, p.uniq, p.dup);
+        if (!table.empty()) table += " ";
+        table += line;
+        if (p.score > best.score) {
+            best = p;
+            bestOut.swap(t);
+        }
+    }
+
+    if (best.score <= 0) {
+        reason = "MapClass 槽位全空（候选偏移都不像箱子表）";
+        return false;
+    }
+
+    // v0.6.0（建议 2）：随机数据也可能凑出「有效格」，所以要求连续两拍结果一致才缓存。
+    static std::uint32_t s_pendBase = 0;
+    static int s_pendOff = 0;
+    static int s_pendN = -1;
+    const bool confirmed = (best.base == s_pendBase && best.off == s_pendOff && best.uniq == s_pendN);
+
+    // 日志：候选结果或箱数变化时写一行，带前 3 个坐标方便肉眼核对
+    static std::uint32_t s_lastBase = 0;
+    static int s_lastOff = 0;
+    static int s_lastN = -1;
+    if (best.base != s_lastBase || best.off != s_lastOff || best.uniq != s_lastN) {
+        char coord[180];
+        int co = 0;
+        coord[0] = '\0';
+        for (size_t i = 0; i < bestOut.size() && i < 3; ++i) {
+            const Pos q = CellXy(bestOut[i].cell);
+            co += std::snprintf(coord + co, sizeof(coord) - (size_t)co, " (%d,%d)", q.first, q.second);
+        }
+        Log("map: base=%08X off=0x%X 箱数=%d%s | 候选 %s |%s",
+            best.base, (unsigned)best.off, best.uniq,
+            confirmed ? "（两拍一致，已缓存）" : "（待下一拍确认）", table.c_str(), coord);
+        s_lastBase = best.base;
+        s_lastOff = best.off;
+        s_lastN = best.uniq;
+    }
+
+    out.swap(bestOut);
+    if (confirmed) {
+        s_bestBase = best.base;
+        s_bestOff = best.off;
+        reason = "MapClass 槽位";
+    } else {
+        s_pendBase = best.base;
+        s_pendOff = best.off;
+        s_pendN = best.uniq;
+        reason = "MapClass 槽位(待确认)";
+    }
     return true;
+}
+
+static bool ReadCrates(std::vector<Crate>& out, std::string& reason) {
+    out.clear();
+    // v0.6.0（建议 5）：旧链式读法（base=0x0087F940 → next 链）整段删除。
+    // 那条链的结构已知不对，留着只会把随机内存当箱子。箱子只从 MapClass 槽位读。
+    return ReadCratesFromMap(out, reason);
 }
 
 // ============================================================
@@ -644,9 +828,9 @@ static bool PatrolTarget(Pos pos, Pos dir, int steps, Pos& out, Pos& outDir) {
         int sx = pos.first + cur.first * steps;
         int sy = pos.second + cur.second * steps;
         if (sx < 0) sx = 0;
-        if (sx > kCellW - 1) sx = kCellW - 1;
+        if (sx > g_mapW - 1) sx = g_mapW - 1;
         if (sy < 0) sy = 0;
-        if (sy > kCellW - 1) sy = kCellW - 1;
+        if (sy > g_mapH - 1) sy = g_mapH - 1;
         if (sx != pos.first || sy != pos.second) {
             out = Pos(sx, sy);
             outDir = cur;
@@ -660,120 +844,58 @@ static bool PatrolTarget(Pos pos, Pos dir, int steps, Pos& out, Pos& outDir) {
 // ============================================================
 // v0.4.0：游戏内命令驱动（鼠标右键点击 + 警戒键），全程不写游戏内存
 //
-// 为什么不写内存：写 dest_off / mission_off 需要两个偏移全对，写错就是把单位
-// 写进非法状态；而右键点击交给游戏自己的寻路与任务系统，只要求「格 → 屏幕像素」
-// 换算对得上。
+// 【v0.5.1 已整段移除】v0.4.0 那套「模拟鼠标右键点击」的实现全部删掉了 ——
+// 用户要求任何环节都不模拟鼠标。下发只剩「写内存字段 dest_off / mission_off」一条路，
+// 见下面的 SendMove。
+// ============================================================
+
+// （此处原本是键盘/鼠标注入辅助函数，v0.5.1 已整段删除）
+
+// ============================================================
+// 下发移动（v0.6.0）：调 UnitClass::MoveTo 虚函数，坐标是 CoordStruct
 //
-// 换算用 YR 的等距投影：
-//     sx = originX + (cx - cy) * tileW/2
-//     sy = originY + (cx + cy) * tileH/2
-// originX/originY 不需要你去量，由 ini 的一个锚点反推：
-//     你告诉它「格 (ax,ay) 在屏幕 (sx,sy)」这两个对应关系即可。
+// 为什么不再写字段（P0-1）：Destination 在对象里是 CoordStruct*，不是格索引。
+// 把 y*W+x 写进指针字段，引擎下一秒就会把它当地址解引用 → 要么不动，要么直接 IE。
+// MoveTo 是 GrizzlyCrateBot 验证过的路径：vtable + 0x4FC，参数 CoordStruct*。
+// write=false 时只看不动。
 // ============================================================
 
-static void ComputeScreenOrigin(int& ox, int& oy) {
-    const int hw = g_cfg.tileW / 2;
-    const int hh = g_cfg.tileH / 2;
-    ox = g_cfg.anchorScreenX - (g_cfg.anchorCellX - g_cfg.anchorCellY) * hw;
-    oy = g_cfg.anchorScreenY - (g_cfg.anchorCellX + g_cfg.anchorCellY) * hh;
-}
-
-static bool CellToScreen(Pos p, int& sx, int& sy) {
-    if (g_cfg.tileW <= 0 || g_cfg.tileH <= 0) return false;
-    int ox = 0, oy = 0;
-    ComputeScreenOrigin(ox, oy);
-    const int hw = g_cfg.tileW / 2;
-    const int hh = g_cfg.tileH / 2;
-    sx = ox + (p.first - p.second) * hw;
-    sy = oy + (p.first + p.second) * hh;
-    return true;
-}
-
-static void SendInputMoveTo(int sx, int sy) {
-    const int sw = GetSystemMetrics(SM_CXSCREEN);
-    const int sh = GetSystemMetrics(SM_CYSCREEN);
-    if (sw < 2 || sh < 2) return;
-    INPUT in = {};
-    in.type = INPUT_MOUSE;
-    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-    in.mi.dx = (LONG)((long long)sx * 65535 / (sw - 1));
-    in.mi.dy = (LONG)((long long)sy * 65535 / (sh - 1));
-    SendInput(1, &in, sizeof(INPUT));
-}
-
-static void SendInputClick(bool right, int holdMs) {
-    INPUT in[2] = {};
-    in[0].type = INPUT_MOUSE;
-    in[0].mi.dwFlags = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-    in[1].type = INPUT_MOUSE;
-    in[1].mi.dwFlags = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
-    SendInput(1, &in[0], sizeof(INPUT));
-    if (holdMs > 0) Sleep((DWORD)holdMs);
-    SendInput(1, &in[1], sizeof(INPUT));
-}
-
-static void SendInputKey(int vk) {
-    INPUT in[2] = {};
-    in[0].type = INPUT_KEYBOARD;
-    in[0].ki.wVk = (WORD)vk;
-    in[1].type = INPUT_KEYBOARD;
-    in[1].ki.wVk = (WORD)vk;
-    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(1, &in[0], sizeof(INPUT));
-    if (g_cfg.clickHoldMs > 0) Sleep((DWORD)g_cfg.clickHoldMs);
-    SendInput(1, &in[1], sizeof(INPUT));
-}
-
-// 点完把鼠标送回窗口中心：YR 的视图会随鼠标贴近屏幕边缘而滚动，
-// 鼠标停在角落会让下一格的换算整体偏掉。
-static int g_winCX = -1, g_winCY = -1;
-
-static void CacheWindowCenter() {
-    HWND h = GetForegroundWindow();
-    if (!h) return;
-    RECT r = {0, 0, 0, 0};
-    if (!GetClientRect(h, &r)) return;
-    if (r.right <= 0 || r.bottom <= 0) return;
-    POINT pt = {r.right / 2, r.bottom / 2};
-    if (!ClientToScreen(h, &pt)) return;
-    g_winCX = pt.x;
-    g_winCY = pt.y;
-}
-
-static bool SendMoveByMouse(Pos xy) {
-    // v0.4.1：改用独立的 [mouse] enable；不再受 [exec] write 约束。
-    // 理由：`write` 的语义是「往游戏内存里写字段」，鼠标点击不属于写内存，
-    // 不该被它连带关掉 —— 否则 write=0 时连巡逻都不动，等于什么都没发生。
-    if (!g_cfg.mouseEnable) return false;
-    if (g_cfg.guardEnable) SendInputKey(g_cfg.guardKey);
-    int sx = 0, sy = 0;
-    if (!CellToScreen(xy, sx, sy)) return false;
-    CacheWindowCenter();
-    SendInputMoveTo(sx, sy);
-    Sleep(20);
-    SendInputClick(true, g_cfg.clickHoldMs);
-    Log("mouse: 目标格 %d,%d → 屏幕 %d,%d（已右键点击）", xy.first, xy.second, sx, sy);
-    if (g_cfg.mouseReturnCenter && g_winCX > 0 && g_winCY > 0) {
-        Sleep(50);
-        SendInputMoveTo(g_winCX, g_winCY);
-    }
-    return true;
-}
-
-// ============================================================
-// 下发移动（memory = 进程内直接写字段；mouse = 右键点击；write=false 时只看不动）
-// ============================================================
+struct CoordXYZ {
+    int X;
+    int Y;
+    int Z;
+};
+using MoveToFn = bool(__thiscall*)(void*, CoordXYZ*);
 
 static bool SendMove(Pos xy) {
-    if (g_cfg.execMode == "mouse") return SendMoveByMouse(xy);
     if (!g_cfg.write) return false;
-    if (!g_cfg.tankAddr || !g_cfg.destOff) return false;
-    if (!SafeWrite32(g_cfg.tankAddr + (std::uint32_t)g_cfg.destOff,
-                     (std::uint32_t)XyCell(xy.first, xy.second)))
+    const std::uint32_t t = ActiveTankAddr();
+    if (!t || !g_cfg.execVtOff) return false;
+
+    static volatile LONG s_vtKick = 0;    // vtable / 函数指针读不到时只提示一次
+    static volatile LONG s_callKick = 0;  // 首次真正调用 MoveTo 时记一行
+
+    std::uint32_t vt = 0;
+    if (!SafeRead32(t, &vt) || !vt) {
+        BeatOnce(&s_vtKick, "move: 单位 %08X 的 vtable 读不到（对象地址可能不对）", t);
         return false;
-    if (g_cfg.missionOff)
-        SafeWrite32(g_cfg.tankAddr + (std::uint32_t)g_cfg.missionOff, (std::uint32_t)g_cfg.mission);
-    return true;
+    }
+    std::uint32_t fn = 0;
+    if (!SafeRead32(vt + (std::uint32_t)g_cfg.execVtOff, &fn) || !fn) {
+        BeatOnce(&s_vtKick, "move: vtable %08X + 0x%X 读不到函数（moveto_vt_off 需标定）",
+                 vt, (unsigned)g_cfg.execVtOff);
+        return false;
+    }
+
+    // 格 → lepton：每格 256，取格心 +128（与 GrizzlyCrateBot 一致）
+    CoordXYZ crd;
+    crd.X = (xy.first << 8) + 128;
+    crd.Y = (xy.second << 8) + 128;
+    crd.Z = 0;   // 未取 CellClass 高度，按地面 0 处理
+    const bool ok = ((MoveToFn)(std::uintptr_t)fn)((void*)(std::uintptr_t)t, &crd);
+    BeatOnce(&s_callKick, "move: 首次 MoveTo(target=%08X cell=%d,%d via %08X) → %s",
+             t, xy.first, xy.second, fn, ok ? "true" : "false");
+    return ok;
 }
 
 // ============================================================
@@ -809,10 +931,11 @@ struct BotState {
 static BotState g_bot;
 
 static bool ReadTankPos(Pos& out) {
-    if (!g_cfg.tankAddr) return false;
+    const std::uint32_t addr = ActiveTankAddr();
+    if (!addr) return false;
     std::uint32_t xr = 0, yr = 0;
-    if (!SafeRead32(g_cfg.tankAddr + (std::uint32_t)g_cfg.offX, &xr)) return false;
-    if (!SafeRead32(g_cfg.tankAddr + (std::uint32_t)g_cfg.offY, &yr)) return false;
+    if (!SafeRead32(addr + (std::uint32_t)g_cfg.offX, &xr)) return false;
+    if (!SafeRead32(addr + (std::uint32_t)g_cfg.offY, &yr)) return false;
     Pos p(LeptonToCell(xr), LeptonToCell(yr));
     if (!ValidXy(p)) return false;
     out = p;
@@ -820,6 +943,9 @@ static bool ReadTankPos(Pos& out) {
 }
 
 static void Tick() {
+    // v0.5.0：只有检测到「警戒」才干活。没警戒就什么都不做 —— 这是用户要求的核心顺序。
+    if (InterlockedCompareExchange(&g_guardActive, 0, 0) == 0) return;
+
     const DWORD now = GetTickCount();
     BotState& st = g_bot;
 
@@ -952,6 +1078,97 @@ static void Tick() {
 }
 
 // ============================================================
+// v0.5.0：警戒检测 —— 挂在 Mission_Enter 的空闲分支（0x004D9427）上
+//
+// 为什么能拿地址：这个回调的 ESI 就是「正在切任务的单位对象」。参考插件
+// BoardingDistance 用的同一落点、同一寄存器，所以坦克对象地址由 hook 直接给出，
+// 不需要在 ini 里标定 [tank] addr。
+//
+// 判定「警戒」：读该单位 + [trigger] mission_off 的任务号，命中 guard_val_a /
+// guard_val_b（默认 5 = Guard、11 = AreaGuard）即为警戒；离开这两个值即解除。
+// 按 G 是你手动做的，程序只负责「看到任务变成警戒就开始、变走就停」。
+// ============================================================
+
+// v0.6.0（P0-3）：用「当前选中对象」做准入门槛。
+// Mission_Enter 对所有阵营都触发，敌方 AI 单位按警戒也会命中，不校验就会转头去控制敌人。
+static bool IsSelectedUnit(std::uint32_t self) {
+    if (!g_cfg.selectAddr) return false;
+    std::uint32_t sel = 0;
+    if (!SafeRead32(g_cfg.selectAddr, &sel)) return false;
+    return sel != 0 && sel == self;
+}
+
+// 偏移未标定时的候选值 dump（v0.6.0：从 +0x20~+0x38 扩到 +0x00~+0x100，每单位只打一次）
+static void DumpMissionCandidates(std::uint32_t self) {
+    // v0.6.1：只对「当前选中单位」dump，并做 2 秒限流 —— 否则一进地图就按单位逐个打
+    // 8 行（+0x00~+0x100），一局下来日志会爆。
+    if (g_cfg.requireSelected && g_cfg.selectAddr && !IsSelectedUnit(self)) return;
+
+    static std::uint32_t lastSelf = 0;
+    static DWORD lastTime = 0;
+    const DWORD nowT = GetTickCount();
+    if (self == lastSelf && (nowT - lastTime) < 2000) return;
+    lastSelf = self;
+    lastTime = nowT;
+    Log("guard: [trigger] mission_off 未标定 —— 单位 %08X 的 +0x00~+0x100 原始值：", self);
+    for (int blk = 0; blk < 0x100; blk += 32) {
+        char buf[700];
+        int off = std::snprintf(buf, sizeof(buf), "  +0x%02X:", blk);
+        for (int i = 0; i < 32; i += 4) {
+            std::uint32_t v = 0;
+            const int rel = blk + i;
+            if (SafeRead32(self + (std::uint32_t)rel, &v))
+                off += std::snprintf(buf + off, sizeof(buf) - (size_t)off, " +%02X=%u", rel, v);
+            else
+                off += std::snprintf(buf + off, sizeof(buf) - (size_t)off, " +%02X=~~", rel);
+            if (off >= (int)sizeof(buf) - 20) break;
+        }
+        Log("%s", buf);
+    }
+    Log("guard: 按 G 前后各看一次，哪个偏移按下后变成 5（或 11）就是 mission_off");
+}
+
+static void CheckGuard(std::uint32_t self) {
+    if (!self) return;
+
+    if (!g_cfg.guardOff) {
+        DumpMissionCandidates(self);
+        return;
+    }
+
+    std::uint32_t mv = 0;
+    if (!SafeRead32(self + (std::uint32_t)g_cfg.guardOff, &mv)) return;
+
+    const bool isGuard = ((int)mv == g_cfg.guardValA) || ((int)mv == g_cfg.guardValB);
+    if (isGuard) {
+        // 准入校验：先比 [tank] addr，再比「当前选中对象」
+        if (g_cfg.requireTank && g_cfg.tankAddr && self != g_cfg.tankAddr) return;
+        if (g_cfg.requireSelected && g_cfg.selectAddr && !IsSelectedUnit(self)) {
+            static volatile LONG s_selSkip = 0;
+            BeatOnce(&s_selSkip, "guard: 单位 %08X 进警戒但不是当前选中对象 → 忽略（require_selected）", self);
+            return;
+        }
+        InterlockedExchange(&g_guardUnit, (LONG)self);
+        if (InterlockedExchange(&g_guardActive, 1) == 0)
+            Log("guard: 单位 %08X 进入警戒（mission=%u）→ 开始捡箱", self, mv);
+    } else {
+        // 只有「当前记录的那个单位」自己离开警戒才算解除，别的单位切任务不影响
+        if (self == (std::uint32_t)InterlockedCompareExchange(&g_guardUnit, 0, 0)) {
+            // v0.6.1（P0）：我们自己下发的 MoveTo 会把 mission 变成 Move(2)/QMove(3)，
+            // 这不是玩家取消警戒。不排除掉的话，第一单下达后机器人会把自己关掉：
+            //   按 G → 5 → active=1 → Tick → SendMove → mission=2 → 下次进来读到 2 → 解除。
+            const bool ourMove = (g_bot.target.active || g_bot.patrol.active) &&
+                                 (mv == 2u || mv == 3u);
+            if (!ourMove) {
+                InterlockedExchange(&g_guardUnit, 0);
+                if (InterlockedExchange(&g_guardActive, 0) == 1)
+                    Log("guard: 单位 %08X 警戒解除（mission=%u）→ 停止捡箱", self, mv);
+            }
+        }
+    }
+}
+
+// ============================================================
 // 初始化（只做一次）：定位目录、读 ini、打印配置
 // ============================================================
 
@@ -979,11 +1196,19 @@ static void EnsureInit() {
         g_cfg.metric == kCheb ? "chebyshev" : (g_cfg.metric == kManhattan ? "manhattan" : "euclid"),
         g_cfg.order == 0 ? "nearest" : "list", g_cfg.patrolEnable ? "on" : "off",
         g_cfg.write ? "on" : "off(只看不动)", g_cfg.intervalSec);
-    Log("箱子槽 0x%08X 坦克 0x%08X 坐标 +0x%X/+0x%X 跳回 0x%08X 补调 0x%08X",
-        g_cfg.base, g_cfg.tankAddr, g_cfg.offX, g_cfg.offY, g_resumeAddr, g_vanillaCall);
+    Log("map: obj=0x%08X 候选偏移 %d 个 stride=0x%X cell=+0x%X slots=%d 地图 %dx%d 指针槽=%s",
+        g_cfg.mapObj, (int)(g_cfg.crateOffCands.empty() ? 1 : g_cfg.crateOffCands.size()),
+        (unsigned)g_cfg.crateStride, (unsigned)g_cfg.crateCellOff, g_cfg.crateSlots,
+        g_mapW, g_mapH, g_cfg.mapObjIsPtr ? "1" : "0");
+    Log("exec: moveto_vt_off=0x%X write=%s | 坦克 0x%08X 坐标 +0x%X/+0x%X 跳回 0x%08X 补调 0x%08X",
+        (unsigned)g_cfg.execVtOff, g_cfg.write ? "1（真下达）" : "0（只看不动）",
+        g_cfg.tankAddr, (unsigned)g_cfg.offX, (unsigned)g_cfg.offY, g_resumeAddr, g_vanillaCall);
+    Log("trigger: mission_off=%d 选中校验=%s(0x%08X) 要求tank=%s",
+        g_cfg.guardOff, g_cfg.requireSelected ? "on" : "off", g_cfg.selectAddr,
+        g_cfg.requireTank ? "on" : "off");
 
-    if (!g_cfg.tankAddr) Log("注意：tank.addr 还是 0，只做检测不控制；标定后填进 ini 再重启游戏");
-    if (!g_cfg.write) Log("注意：exec.write=0，只算不动（先确认偏移正确再开）");
+    if (!g_cfg.tankAddr) Log("注意：tank.addr 还是 0；v0.6.0 由 hook 给的选中单位驱动，可以留空");
+    if (!g_cfg.write) Log("注意：exec.write=0，只算不动（先确认 moveto_vt_off 正确再开）");
 }
 
 // 热键：边沿触发，按住不连发
@@ -1010,6 +1235,12 @@ static void StepIfDue() {
 
     const DWORD now = GetTickCount();
     if (g_lastStep && (now - g_lastStep) < (DWORD)(g_cfg.intervalSec * 1000)) return;
+
+    // v0.6.0（P0-2）：即便线程与 hook 同时驱动，也只允许一个进入 Tick，
+    // 否则会双重下达、g_bot 状态互踩。
+    static volatile LONG s_stepLock = 0;
+    if (InterlockedCompareExchange(&s_stepLock, 1, 0) != 0) return;
+
     g_lastStep = now;
     Tick();
 
@@ -1074,33 +1305,48 @@ static void StepIfDue() {
                     beatNo, xr, yr, LeptonToCell(xr), LeptonToCell(yr));
         }
     }
+
+    InterlockedExchange(&s_stepLock, 0);   // v0.6.0：释放步进锁
 }
 
 // ============================================================
 // hook 回调：0x004D9427（mov ecx,esi / call 0x70D8F0）
 //
-// 顺序严格按原版：先补调 0x70D8F0（this = ESI），再跳回 0x004D942C。
-// 我们自己的逻辑插在补调之前跑，不碰 EAX/ECX，也不碰栈。
+// v0.6.0 顺序调整（P0-1 后半 + 建议 6/7）：
+//   ① 先补调被覆盖的 0x70D8F0（this = ESI），再跑自己的逻辑 ——
+//      不能在单位自己的 Mission_Enter 里改它的任务，否则容易和引擎任务状态打架。
+//   ② 嵌套时仍然补调原函数，只是不再跑自己的 Step ——
+//      以前直接 return 会让那次嵌套进入的游戏逻辑整段丢失。
+//   ③ EAX 直接沿用补调返回值，不再拼掩码。
 // ============================================================
 
 typedef bool(__thiscall* UpdateEnterFn)(void* self);
 
 EXPORT_FUNC(AutoCrate_Tick) {
-    // 防重入：万一 0x70D8F0 内部又走到这里，直接当透明的一层
-    if (InterlockedExchange(&g_inHook, 1) != 0) return (DWORD)g_resumeAddr;
+    const std::uintptr_t self = (std::uintptr_t)R->ESI();
+
+    // 嵌套（例如 MoveTo 反过来又触发 Mission_Enter）：只补调，不做自己的事
+    if (InterlockedExchange(&g_inHook, 1) != 0) {
+        bool retNested = false;
+        if (g_vanillaCall && self)
+            retNested = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
+        R->EAX((std::uint32_t)retNested);
+        return (DWORD)g_resumeAddr;
+    }
 
     BeatOnce(&g_kick, "hb: AutoCrate_Tick 首次被调用（0x004D9427）");
 
     EnsureInit();
-    StepIfDue();
 
     // 原样补调被 jmp 覆盖掉的那条 call
-    const std::uintptr_t self = (std::uintptr_t)R->ESI();
     bool ret = false;
-    if (g_vanillaCall && self) {
+    if (g_vanillaCall && self)
         ret = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
-    }
-    R->EAX((R->EAX() & 0xFFFFFF00u) | (ret ? 1u : 0u));
+    R->EAX((std::uint32_t)ret);
+
+    // 自己的逻辑放在补调之后：先看警戒，再步进
+    CheckGuard((std::uint32_t)self);
+    StepIfDue();
 
     InterlockedExchange(&g_inHook, 0);
     return (DWORD)g_resumeAddr;
@@ -1231,7 +1477,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.4.1 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.6.1 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
