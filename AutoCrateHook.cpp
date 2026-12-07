@@ -1,11 +1,19 @@
-// AutoCrateHook.cpp  v0.9.2  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.3  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.2
+//  ★ 版本标记：v0.9.3
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.2” 开头
-//       · 日志里出现 `selfhook: 本次安装目标 = 0xXXXXXXXX（由 reloc 搜索得出）`
-//       · 日志里出现 `selfhook: 已安装` 与 `hb: selfhook 首次进入`
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.3” 开头
+//       · 日志里出现 `selfhook: 已安装` 与 `hookstat #N: ... 被调用 X 次`
+//       · hookstat 的被调用次数若一直是 0，说明 hook 点选错了（见下）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.9.3 回答「装上了为什么没反应」：
+//      v0.9.2 实机已成功写入 —— `selfhook: 0x0244FAE0 现场 = E8 C4 44 23 00`
+//      → `已安装 —— 现在 = E9 CB 52 29 78`，目标算出来正是本 DLL 的 HookEntry。
+//      但 `hb:` 一次都没出现。原因：0x70D8F0 这个函数（BoardingDistance 用的同一个）
+//      是「单位进出建筑/运输载具」的处理，框选坦克、按警戒键都不走它。
+//      所以新增 hookstat 行：每隔 10 秒报「目标地址首字节是否还是 E9 + 被调用几次」。
+//      0 次 = hook 装对了但这条路根本没人走 → 必须换驱动方式，不能再等它。
 //
 //  v0.9.2 修 v0.9.1 的两个「覆盖」缺陷：
 //      v0.9.1 实机日志已经搜对了 —— `reloc: 命中 1 处，采用 0x0247FADC（delta=+1FA66B5）`，
@@ -398,6 +406,8 @@ static volatile LONG g_worker_started = 0;  // v0.3.19：单实例保护，只�
 // v0.6.3：最近一次步进是谁驱动的。0 = hook 回调，1 = 工作线程，-1 = 还没跑过。
 // 心跳行会把它打出来 —— 这样「hook 到底有没有装上」不用再靠猜 hb: 有没有出现。
 static volatile LONG g_lastDriver = -1;
+// v0.9.3：hook 被真正调用过多少次。装上了但一直是 0，就说明这个 call 根本没被走过。
+static volatile LONG g_hookHits = 0;
 
 // v0.5.0：警戒触发状态。hook 回调每次都会带单位对象（ESI），
 // 命中警戒任务就记下来，Tick 只在这个状态为真时干活。
@@ -1702,6 +1712,30 @@ static void StepIfDue() {
             havePos ? "读到" : "读不到（tank.addr 或 off_x/off_y 未标定）", g_bot.picked,
             g_bot.timeouts, g_bot.issued, g_bot.patrols,
             drv == 0 ? "hook" : (drv == 1 ? "线程" : "无（hook 未调用且线程未起）"));
+
+        // v0.9.3：hook 还活着吗、被走过几次。
+        // 装上了但一直 0 次 → 这个 call 属「单位进出建筑/运输载具」的处理，
+        // 框选坦克、按警戒键都不走它。那是 hook 点选错了，不是没装上。
+        // 这里不用 __try —— 本函数有 std::vector / std::string 局部对象，混用会 C2712。
+        {
+            const LONG hits = InterlockedCompareExchange(&g_hookHits, 0, 0);
+            const std::uint32_t ta = g_hookTarget;
+            MEMORY_BASIC_INFORMATION hmbi;
+            const char* st = "读不到";
+            bool readable = false;
+            if (VirtualQuery((LPCVOID)(std::uintptr_t)ta, &hmbi, sizeof(hmbi)) == sizeof(hmbi)) {
+                readable = (hmbi.State == MEM_COMMIT) &&
+                           (hmbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+            }
+            if (readable) {
+                const unsigned char b0 = *(const unsigned char*)(std::uintptr_t)ta;
+                st = (b0 == 0xE9) ? "E9 仍在（没被覆盖）"
+                                  : (b0 == 0xE8 ? "还是原版 E8（未安装）" : "首字节已被改写");
+            }
+            Log("hookstat #%d: 目标=%08X %s，被调用 %ld 次%s", beatNo, (unsigned)ta, st, (long)hits,
+                hits > 0 ? "" : "（0 次 = 还没有任何单位走过这个 call）");
+        }
         if (havePos)
             Log("beat #%d: 坦克在 %d,%d，半径 %d 格，write=%s", beatNo, p.first, p.second,
                 g_cfg.radius, g_cfg.write ? "1（会真的下发）" : "0（只看不动）");
@@ -1968,6 +2002,8 @@ static void AdaptToRelocatedExe() {
 
 // thunk 主体：顺序与原 AutoCrate_Tick 完全一致（先补调、再自己的事）
 static void __cdecl CrateTickThunk(unsigned self) {
+    // v0.9.3：任何一次进入都计数（含嵌套），用来回答「这个 call 到底被走过没有」
+    InterlockedIncrement(&g_hookHits);
     if (InterlockedExchange(&g_inHook, 1) != 0) {
         bool ret = false;
         if (g_vanillaCall && self)
@@ -2254,7 +2290,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.2 已进入 gamemd.exe 进程（自己装 hook；加壳版会先全内存找真实 call）");
+    RawLog("load: AutoCrateHook v0.9.3 已进入 gamemd.exe 进程（自己装 hook；每 10 秒报 hook 存活与调用次数）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
