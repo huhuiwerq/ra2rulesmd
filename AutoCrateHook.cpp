@@ -1,11 +1,19 @@
-// AutoCrateHook.cpp  v0.6.2  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.6.3  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.6.2
+//  ★ 版本标记：v0.6.3
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.6.2” 开头
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.6.3” 开头
 //       · 全文没有 dest_off / mission_off 写字段（下发只走 MoveTo 虚函数）
 //       · 全文没有任何鼠标/键盘注入调用
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.6.3 修「彻底静默」：
+//      实机日志（v0.6.2）只有 load / pin 两组行，连 hb: 都没有 —— 说明 .inj 没生效、
+//      hook 一次都没被调用；而 v0.6.0 起又把工作线程默认关掉，于是完全没有驱动，
+//      一步都不会跑。现在：
+//        ① AUTOCRATE_USE_THREAD 默认改回 1（步进锁已能防双驱动互踩）；
+//        ② 新增 g_lastDriver，心跳行末尾打「驱动=hook / 线程 / 无」，
+//           以后不必再靠 hb: 有没有出现来猜 hook 是否装上。
 //
 //  v0.6.2 修编译错误（用户 GitHub Actions 实测）：
 //      C2065: 'g_cfg': undeclared identifier，报在 ActiveTankAddr 那一行。
@@ -181,10 +189,14 @@
 
 // 是否用工作线程驱动逻辑。默认 1；若游戏仍起不来，编译时加 -DAUTOCRATE_USE_THREAD=0
 // 退回「只靠 hook」的模式（此时必须在游戏目录放好 AutoCrateHook.dll.inj）。
-// v0.6.0：默认关闭工作线程 —— P0-2。hook 驱动已实测可用（日志有 hb:），
-// 线程与 hook 同时调 StepIfDue 会双重下达、互踩 g_bot。只在调试时才显式打开。
+// v0.6.3：默认重新打开工作线程。
+//   v0.6.0 关掉它是因为「线程与 hook 同时跑会互踩」；但同一版已经给 StepIfDue
+//   加了步进锁，双驱动现在只可能有一个进 Tick，安全性问题已消除。
+//   而不开线程的代价太大：实机日志（v0.6.2）只有 load/pin，连 hb: 都没有 ——
+//   .inj 没生效时 hook 一次都不调用，线程又关着，等于彻底静默、一步不跑。
+//   现在改成「hook 优先、线程兜底」：两个都开着，谁先到谁步进，靠锁互斥。
 #ifndef AUTOCRATE_USE_THREAD
-#  define AUTOCRATE_USE_THREAD 0
+#  define AUTOCRATE_USE_THREAD 1
 #endif
 
 #define WIN32_LEAN_AND_MEAN
@@ -275,6 +287,9 @@ static DWORD g_lastStep = 0;         // 上次逻辑步进的时间戳
 static volatile LONG g_kick = 0;     // 心跳计数器（BeatOnce 走 InterlockedExchange，必须是 LONG）
 static HANDLE g_thread = nullptr;    // 工作线程句柄（v0.3.14：不依赖 hook 也能跑）
 static volatile LONG g_worker_started = 0;  // v0.3.19：单实例保护，只允许建一个工作线程
+// v0.6.3：最近一次步进是谁驱动的。0 = hook 回调，1 = 工作线程，-1 = 还没跑过。
+// 心跳行会把它打出来 —— 这样「hook 到底有没有装上」不用再靠猜 hb: 有没有出现。
+static volatile LONG g_lastDriver = -1;
 
 // v0.5.0：警戒触发状态。hook 回调每次都会带单位对象（ESI），
 // 命中警戒任务就记下来，Tick 只在这个状态为真时干活。
@@ -1271,10 +1286,12 @@ static void StepIfDue() {
         Pos p{0, 0};
         const bool havePos = ReadTankPos(p);
 
-        Log("beat #%d: 箱子 %d 个（%s） 坦克位置 %s 已捡 %d 超时 %d 下达 %d 巡逻 %d", beatNo,
+        const LONG drv = InterlockedCompareExchange(&g_lastDriver, 0, 0);
+        Log("beat #%d: 箱子 %d 个（%s） 坦克位置 %s 已捡 %d 超时 %d 下达 %d 巡逻 %d 驱动=%s", beatNo,
             (int)beatCrates.size(), beatWhy.c_str(),
             havePos ? "读到" : "读不到（tank.addr 或 off_x/off_y 未标定）", g_bot.picked,
-            g_bot.timeouts, g_bot.issued, g_bot.patrols);
+            g_bot.timeouts, g_bot.issued, g_bot.patrols,
+            drv == 0 ? "hook" : (drv == 1 ? "线程" : "无（hook 未调用且线程未起）"));
         if (havePos)
             Log("beat #%d: 坦克在 %d,%d，半径 %d 格，write=%s", beatNo, p.first, p.second,
                 g_cfg.radius, g_cfg.write ? "1（会真的下发）" : "0（只看不动）");
@@ -1356,6 +1373,7 @@ EXPORT_FUNC(AutoCrate_Tick) {
 
     // 自己的逻辑放在补调之后：先看警戒，再步进
     CheckGuard((std::uint32_t)self);
+    InterlockedExchange(&g_lastDriver, 0);   // v0.6.3：标记本次由 hook 驱动
     StepIfDue();
 
     InterlockedExchange(&g_inHook, 0);
@@ -1437,7 +1455,8 @@ static void ThreadBodyImpl() {
 
     for (;;) {
         if (InterlockedCompareExchange(&g_stop, 0, 0) != 0) break;
-        StepIfDue();   // 内部按 exec.interval 节流，与 hook 共用同一套逻辑
+        InterlockedExchange(&g_lastDriver, 1);   // v0.6.3：标记本次由线程驱动
+        StepIfDue();   // 内部按 exec.interval 节流，与 hook 共用同一套逻辑（有步进锁互斥）
         Sleep(50);
     }
 
@@ -1487,7 +1506,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.6.2 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.6.3 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
