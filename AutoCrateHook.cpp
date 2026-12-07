@@ -1,11 +1,22 @@
-// AutoCrateHook.cpp  v0.8.4  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.0  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.8.4
+//  ★ 版本标记：v0.9.0
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.8.4” 开头
-//       · 日志里出现 rebase: 行（主模块基址 + delta + 换算后的地址）
-//       · 日志里出现 mainmod: 行（两种地址各读一次字节）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.0” 开头
+//       · 日志里出现 selfhook: 行（现场 5 字节 + 是否安装）
+//       · 日志里出现 hb: selfhook 首次进入（0x004D9427）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.9.0 改为自己做 inline hook，不再依赖 Syringe 的 .inj：
+//      静态核对用户上传的 gamemd.exe（md5 fe2301a1f48841aa084aade100b25335）：
+//        · DllCharacteristics = 0x0000（未设 DYNAMIC_BASE）
+//        · 节表只有 .text/.rdata/.data/.rsrc，**没有 .reloc**
+//        → 该 exe 物理上不可能被 ASLR 重定位，必然在 0x400000，delta 恒为 0。
+//        · 0x004D9427 静态字节 = E8 C4 44 23 00（call 0x70D8F0），地址正确。
+//      所以运行时「Protect=0x4 + 全零」只能解释为：写入的内容是 0 ——
+//      Syringe 把导出名解析成 0 地址后，写进去的就是 5 个零。
+//      于是 v0.9.0 自己 VirtualProtect + 写 E9 rel32 跳到 HookEntry，
+//      校验不通过（已被别人改过）就一律不装，只报告。
 //
 //  v0.8.4 把「地址基准错位」从诊断变成生效：
 //      v0.8.2 日志里，四个绝对 VA 同时失效 ——
@@ -743,6 +754,12 @@ struct Cfg {
     // 1 = 自动换算（默认）；0 = 用 ini 里的原值（想手工填绝对地址时用）。
     bool rebaseEnable = true;
 
+    // v0.9.0：[selfhook] 自己做 inline hook，不再依赖 Syringe 的 .inj。
+    // PE 核对已证明该 exe 无 ASLR（DllCharacteristics=0、无 .reloc），
+    // 0x004D9427 静态字节就是 E8 C4 44 23 00 —— 地址没错，是写入内容被写成了 0。
+    bool selfHookEnable = true;
+    std::uint32_t selfHookTarget = 0x004D9427;  // 被覆盖的 5 字节 call 起始
+
     // [hook]
     std::uint32_t resumeAddr = 0x004D942C;
     std::uint32_t vanillaCall = 0x0070D8F0;
@@ -877,6 +894,8 @@ static bool LoadCfg(Cfg& c) {
     c.crateScanMs = (int)IniNum("map", "crate_scan_ms", c.crateScanMs);
     c.mapObjIsPtr = IniFlag("map", "map_obj_is_ptr", c.mapObjIsPtr);
     c.rebaseEnable = IniFlag("game", "rebase", c.rebaseEnable);
+    c.selfHookEnable = IniFlag("selfhook", "enable", c.selfHookEnable);
+    c.selfHookTarget = (std::uint32_t)IniNum("selfhook", "target", (long)c.selfHookTarget);
     c.mapW = (int)IniNum("map", "map_w", c.mapW);
     c.mapH = (int)IniNum("map", "map_h", c.mapH);
     if (c.mapW < 16) c.mapW = 16;
@@ -1772,6 +1791,223 @@ EXPORT_FUNC(AutoCrate_Tick) {
 }
 
 // ============================================================
+// v0.9.0：自己做 inline hook，彻底绕开 Syringe 的 .inj
+//
+// 依据 —— gamemd.exe 静态核对（md5 fe2301a1f48841aa084aade100b25335，4,813,072 B）：
+//   · DllCharacteristics = 0x0000   → 未设 DYNAMIC_BASE
+//   · 节表只有 .text/.rdata/.data/.rsrc，**没有 .reloc**
+//   → 物理上不可能被 ASLR 重定位，必然加载在 0x400000，delta 恒为 0。
+//   · 0x004D9427 静态字节 = E8 C4 44 23 00（call 0x70D8F0），地址完全正确。
+// 于是运行时「Protect=0x4 + 全零」只剩一种解释：有东西把 5 个字节写成了 0。
+// 在 .inj 这条路上，Syringe 把导出名解析成 0 地址之后，写进去的就是 5 个零。
+// 结论：不再指望它，自己 VirtualProtect + 写 E9 rel32。
+//
+// 覆盖 5 字节（原 call），跳回 0x004D942C；原 call 的语义由 thunk 用函数指针补调，
+// 返回值经 g_retEax 带回 EAX —— 后续 `84 C0 / test al,al` 照旧生效。
+// ============================================================
+
+static std::uint32_t g_hookTarget = 0x004D9427;    // 被我们覆盖的 call 指令起始地址
+static std::uint32_t g_retEax = 0;                  // 原函数返回值（跨寄存器带回）
+static void(__cdecl* g_pfnThunk)(unsigned) = nullptr;
+static volatile LONG g_selfHookInstalled = 0;
+
+static bool BytesEq(const unsigned char* a, const unsigned char* b, int n) {
+    for (int i = 0; i < n; ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+// thunk 主体：顺序与原 AutoCrate_Tick 完全一致（先补调、再自己的事）
+static void __cdecl CrateTickThunk(unsigned self) {
+    if (InterlockedExchange(&g_inHook, 1) != 0) {
+        bool ret = false;
+        if (g_vanillaCall && self)
+            ret = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
+        g_retEax = (std::uint32_t)ret;
+        return;
+    }
+    BeatOnce(&g_kick, "hb: selfhook 首次进入（0x004D9427）");
+    EnsureInit();
+
+    bool ret = false;
+    if (g_vanillaCall && self)
+        ret = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
+    g_retEax = (std::uint32_t)ret;
+
+    NoteUnitSeen(self);
+    CheckGuard(self);
+    InterlockedExchange(&g_lastDriver, 0);   // 标记本次由 hook 驱动
+    StepIfDue();
+
+    InterlockedExchange(&g_inHook, 0);
+}
+
+// 5 字节 jmp 的落点。__declspec(naked)：不生成序言，寄存器全由我们管。
+// 栈账：进入时 = 原 call 之前的 esp（原 call 被换成 jmp，没 push 返回地址），
+// 所以末尾用 push 0x004D942C + ret 补上那个返回地址，等价于原 call 的返回。
+#if defined(_M_IX86)
+static void __declspec(naked) HookEntry() {
+    __asm {
+        pushad
+        push esi
+        call dword ptr [g_pfnThunk]
+        add  esp, 4
+        popad
+        mov  eax, dword ptr [g_retEax]
+        push 4D942Ch
+        ret
+    }
+}
+#endif
+
+static bool InstallSelfHook() {
+#if !defined(_M_IX86)
+    RawLog("selfhook: 非 x86 构建，跳过（本 DLL 必须是 32 位）");
+    return false;
+#else
+    if (!g_cfg.selfHookEnable) {
+        RawLog("selfhook: [selfhook] enable=0，不安装");
+        return false;
+    }
+    if (InterlockedCompareExchange(&g_selfHookInstalled, 1, 0) != 0) return true;
+    if (g_cfg.selfHookTarget) g_hookTarget = g_cfg.selfHookTarget;
+    g_pfnThunk = &CrateTickThunk;
+
+    const unsigned char want[5] = {0xE8, 0xC4, 0x44, 0x23, 0x00};
+    unsigned char cur[5] = {0, 0, 0, 0, 0};
+    bool readOk = false;
+    __try {
+        const unsigned char* src = (const unsigned char*)(std::uintptr_t)g_hookTarget;
+        for (int i = 0; i < 5; ++i) cur[i] = src[i];
+        readOk = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        readOk = false;
+    }
+
+    char buf[460];
+    if (!readOk) {
+        std::snprintf(buf, sizeof(buf),
+                      "selfhook: 读 0x%08X 前 5 字节失败（页不可读），不安装",
+                      (unsigned)g_hookTarget);
+        RawLog(buf);
+        return false;
+    }
+
+    const bool isVanilla = BytesEq(cur, want, 5);
+    std::snprintf(buf, sizeof(buf),
+                  "selfhook: 0x%08X 现场 = %02X %02X %02X %02X %02X（%s）",
+                  (unsigned)g_hookTarget, cur[0], cur[1], cur[2], cur[3], cur[4],
+                  isVanilla ? "原版 call 0x70D8F0，可以接管"
+                            : "不是原版 —— 已被别的插件改过，暂不安装（避免叠加破坏）");
+    RawLog(buf);
+    if (!isVanilla) return false;
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect((void*)(std::uintptr_t)g_hookTarget, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        std::snprintf(buf, sizeof(buf), "selfhook: VirtualProtect 失败，err=%lu",
+                      (unsigned long)GetLastError());
+        RawLog(buf);
+        return false;
+    }
+
+    unsigned char patch[5] = {0xE9, 0, 0, 0, 0};
+    const std::int32_t rel =
+        (std::int32_t)((std::intptr_t)(void*)&HookEntry - ((std::intptr_t)g_hookTarget + 5));
+    const unsigned char* rp = (const unsigned char*)&rel;
+    for (int i = 0; i < 4; ++i) patch[1 + i] = rp[i];
+
+    unsigned char* dst = (unsigned char*)(std::uintptr_t)g_hookTarget;
+    for (int i = 0; i < 5; ++i) dst[i] = patch[i];
+
+    VirtualProtect((void*)(std::uintptr_t)g_hookTarget, 5, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), (void*)(std::uintptr_t)g_hookTarget, 5);
+
+    const bool ok = BytesEq((const unsigned char*)(std::uintptr_t)g_hookTarget, patch, 5);
+    std::snprintf(buf, sizeof(buf),
+                  "selfhook: %s —— 0x%08X 现在 = %02X %02X %02X %02X %02X（E9 → HookEntry，rel=0x%X）",
+                  ok ? "已安装" : "安装后复验失败", (unsigned)g_hookTarget,
+                  patch[0], patch[1], patch[2], patch[3], patch[4], (unsigned)rel);
+    RawLog(buf);
+    if (!ok) InterlockedExchange(&g_selfHookInstalled, 0);
+    return ok;
+#endif
+}
+
+// v0.9.0：运行时读一遍主模块的节表，回答「map_obj 为什么是 RESERVE」。
+// 静态核对发现 0x0087F7E8 落在 .data 的 BSS 段（VSize 0x367BE4 远大于 RawSize 0x6C000），
+// 这段在加载时本应由 loader 提交并清零；实测 RESERVE 说明运行时布局与文件不一致。
+static void LogSectionProbe() {
+    __try {
+        const unsigned char* p = (const unsigned char*)GetModuleHandleA(nullptr);
+        const std::uint32_t e_lfanew = *(const std::uint32_t*)(p + 0x3C);
+        const unsigned char* nt = p + e_lfanew;
+        const unsigned short nsec = *(const unsigned short*)(nt + 6);
+        const unsigned short optsz = *(const unsigned short*)(nt + 20);
+        const unsigned char* opt = nt + 24;
+        const std::uint32_t imgBase = *(const std::uint32_t*)(opt + 28);
+        const std::uint32_t sizeImg = *(const std::uint32_t*)(opt + 56);
+        const unsigned short dllChar = *(const unsigned short*)(opt + 70);
+
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "sect: base=0x%08X SizeOfImage=0x%X DllChar=0x%04X（%s）",
+                      (unsigned)imgBase, (unsigned)sizeImg, (unsigned)dllChar,
+                      (dllChar & 0x40) ? "有 DYNAMIC_BASE" : "无 DYNAMIC_BASE → 不会被重定位");
+        RawLog(buf);
+
+        struct Sec {
+            char nm[9];
+            std::uint32_t va, vs, rs;
+        };
+        Sec secs[16];
+        int n = (int)(nsec > 16 ? 16 : nsec);
+        const unsigned char* secoff = opt + optsz;
+        for (int i = 0; i < n; ++i) {
+            const unsigned char* o = secoff + i * 40;
+            for (int k = 0; k < 8; ++k) secs[i].nm[k] = o[k] ? (char)o[k] : ' ';
+            secs[i].nm[8] = '\0';
+            secs[i].vs = *(const std::uint32_t*)(o + 8);
+            secs[i].va = *(const std::uint32_t*)(o + 12);
+            secs[i].rs = *(const std::uint32_t*)(o + 16);
+            std::snprintf(buf, sizeof(buf), "sect: %s VA=0x%X VSize=0x%X RawSize=0x%X",
+                          secs[i].nm, (unsigned)secs[i].va, (unsigned)secs[i].vs,
+                          (unsigned)secs[i].rs);
+            RawLog(buf);
+        }
+
+        std::uint32_t probe[8];
+        int pn = 0;
+        if (g_cfg.mapObj && pn < 8) probe[pn++] = g_cfg.mapObj;
+        if (g_cfg.selectAddr && pn < 8) probe[pn++] = g_cfg.selectAddr;
+        for (std::size_t i = 0; i < g_cfg.crateOffCands.size() && pn < 8; ++i)
+            probe[pn++] = g_cfg.mapObj + (std::uint32_t)g_cfg.crateOffCands[i];
+
+        for (int i = 0; i < pn; ++i) {
+            const std::uint32_t rva = probe[i] - imgBase;
+            int hit = -1;
+            for (int j = 0; j < n; ++j)
+                if (rva >= secs[j].va && rva < secs[j].va + secs[j].vs) {
+                    hit = j;
+                    break;
+                }
+            if (hit < 0) {
+                std::snprintf(buf, sizeof(buf), "sect: 0x%08X 不在任何节里（RVA 0x%X）",
+                              (unsigned)probe[i], (unsigned)rva);
+            } else {
+                const std::uint32_t rel = rva - secs[hit].va;
+                std::snprintf(buf, sizeof(buf), "sect: 0x%08X → %s +0x%X（%s）",
+                              (unsigned)probe[i], secs[hit].nm, (unsigned)rel,
+                              rel < secs[hit].rs ? "在文件数据内"
+                                                 : "超出 RawSize → 属 BSS，文件里没有初始字节");
+            }
+            RawLog(buf);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        RawLog("sect: 解析主模块节表时出现异常（已吞掉，不影响游戏）");
+    }
+}
+
+// ============================================================
 // DllMain：只写一行日志，别的一概不做
 //
 // 参考实现连线程都不起 —— 逻辑由 hook 回调驱动，加载器锁里只留一句日志。
@@ -1862,7 +2098,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.8.4 已进入 gamemd.exe 进程（线程已接管，DllMain 保持最轻）");
+    RawLog("load: AutoCrateHook v0.9.0 已进入 gamemd.exe 进程（线程已接管，自己装 hook）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -1895,6 +2131,11 @@ static bool ThreadPrologue() {
 
     // 7) hook 现场：若 Syringe 已应用 .inj，0x4D9427 此刻应已被改写
     LogHookState("thread-start");
+
+    // 8) v0.9.0：先报节布局（回答 map_obj 为何 RESERVE），再自己装 hook。
+    // 顺序不能反 —— InstallSelfHook 要先看到现场字节，才能判断该不该接管。
+    LogSectionProbe();
+    InstallSelfHook();
     return true;
 }
 
