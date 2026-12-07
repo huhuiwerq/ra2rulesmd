@@ -1,11 +1,19 @@
-// AutoCrateHook.cpp  v0.9.0  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.1  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.0
+//  ★ 版本标记：v0.9.1
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.0” 开头
-//       · 日志里出现 selfhook: 行（现场 5 字节 + 是否安装）
-//       · 日志里出现 hb: selfhook 首次进入（0x004D9427）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.1” 开头
+//       · 日志里出现 sect: 行（主模块节表，用来判断跑的是不是你以为的那个 exe）
+//       · 日志里出现 selfhook: 行，且现场字节是 E8 C4 44 23 00
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.9.1 加「加壳版自救」：
+//      v0.9.0 实机发现运行时主模块 SizeOfImage=0x52000（328 KB）、DllChar=0x8100，
+//      而用户上传的 gamemd.exe 是 0x793000 / 0x0000 —— 跑的是壳（3DM 整合版），
+//      真实程序被解压到别处，所以全部「相对 0x400000」的地址落空。
+//      关键性质：整体平移不改变 call 的相对偏移，E8 C4 44 23 00 会原样留在内存。
+//      所以现场不是原版时，全地址空间搜这 5 个字节，命中处就是真实 hook 点，
+//      并把 hook 目标 / 跳回地址 / 被覆盖的 call 目标一起平移（日志 reloc: 行）。
 //
 //  v0.9.0 改为自己做 inline hook，不再依赖 Syringe 的 .inj：
 //      静态核对用户上传的 gamemd.exe（md5 fe2301a1f48841aa084aade100b25335）：
@@ -759,6 +767,8 @@ struct Cfg {
     // 0x004D9427 静态字节就是 E8 C4 44 23 00 —— 地址没错，是写入内容被写成了 0。
     bool selfHookEnable = true;
     std::uint32_t selfHookTarget = 0x004D9427;  // 被覆盖的 5 字节 call 起始
+    // v0.9.1：现场不是原版时，是否全内存搜索原版 call（应对加壳/重定位），默认开
+    bool selfHookScanReloc = true;
 
     // [hook]
     std::uint32_t resumeAddr = 0x004D942C;
@@ -896,6 +906,7 @@ static bool LoadCfg(Cfg& c) {
     c.rebaseEnable = IniFlag("game", "rebase", c.rebaseEnable);
     c.selfHookEnable = IniFlag("selfhook", "enable", c.selfHookEnable);
     c.selfHookTarget = (std::uint32_t)IniNum("selfhook", "target", (long)c.selfHookTarget);
+    c.selfHookScanReloc = IniFlag("selfhook", "scan_reloc", c.selfHookScanReloc);
     c.mapW = (int)IniNum("map", "map_w", c.mapW);
     c.mapH = (int)IniNum("map", "map_h", c.mapH);
     if (c.mapW < 16) c.mapW = 16;
@@ -1790,6 +1801,135 @@ EXPORT_FUNC(AutoCrate_Tick) {
     return (DWORD)g_resumeAddr;
 }
 
+// v0.9.1 起：这几个全局与 BytesEq 提前定义 —— AdaptToRelocatedExe 要用，必须早于 v0.9.0 块
+static std::uint32_t g_hookTarget = 0x004D9427;    // 被我们覆盖的 call 指令起始地址
+static std::uint32_t g_retEax = 0;                  // 原函数返回值（跨寄存器带回）
+static void(__cdecl* g_pfnThunk)(unsigned) = nullptr;
+static volatile LONG g_selfHookInstalled = 0;
+static volatile LONG g_relocAdapted = 0;            // v0.9.1：重定位适配只跑一次
+
+static bool BytesEq(const unsigned char* a, const unsigned char* b, int n) {
+    for (int i = 0; i < n; ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+// ============================================================
+// v0.9.1：加壳版自救 —— 自己找出真实代码在哪
+//
+// v0.9.0 实机已证明：运行时主模块 SizeOfImage=0x52000（328 KB）、DllChar=0x8100，
+// 而用户上传的 gamemd.exe 是 SizeOfImage=0x793000 / DllChar=0x0000。
+// 328 KB 的主映像 + NX 标志 = 典型的壳（3DM 整合版）；壳先跑，再把真实程序
+// 解压到别处执行，所以 0x4D9427 / 0x0087F7E8 这些「相对 0x400000 的地址」全部落空。
+//
+// 关键性质：整体平移不改变 call 的**相对**偏移。原版 `call 0x70D8F0` 的 5 个字节
+// E8 C4 44 23 00 在壳解压后仍然原样存在，只是落在另一个基址上。
+// 所以：全地址空间搜这 5 个字节 → 命中处就是真实 hook 点，同时得到 delta。
+// 找到后把 hook 目标、跳回地址、被覆盖的 call 目标一起平移，后续全部按真实地址走。
+// ============================================================
+
+static void AdaptToRelocatedExe() {
+    if (InterlockedCompareExchange(&g_relocAdapted, 1, 0) != 0) return;
+
+    const unsigned char want[5] = {0xE8, 0xC4, 0x44, 0x23, 0x00};
+    unsigned char cur[5] = {0, 0, 0, 0, 0};
+    bool curOk = false;
+    __try {
+        const unsigned char* s = (const unsigned char*)(std::uintptr_t)g_hookTarget;
+        for (int i = 0; i < 5; ++i) cur[i] = s[i];
+        curOk = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        curOk = false;
+    }
+    if (curOk && BytesEq(cur, want, 5)) return;   // 原版就在原位，无需搜索
+
+    char buf[420];
+    std::snprintf(buf, sizeof(buf),
+                  "reloc: 0x%08X 处不是原版（%02X %02X %02X %02X %02X），开始全内存搜索原版 call",
+                  (unsigned)g_hookTarget,
+                  curOk ? cur[0] : 0, curOk ? cur[1] : 0, curOk ? cur[2] : 0,
+                  curOk ? cur[3] : 0, curOk ? cur[4] : 0);
+    RawLog(buf);
+
+    if (!g_cfg.selfHookScanReloc) {
+        RawLog("reloc: [selfhook] scan_reloc=0，不搜索");
+        return;
+    }
+
+    std::uint32_t hits[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int nh = 0;
+    std::uint32_t best = 0;
+
+    MEMORY_BASIC_INFORMATION mbi;
+    std::uintptr_t addr = 0x00010000;
+    while (addr < 0x7FFF0000) {
+        if (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        const std::uintptr_t rbase = (std::uintptr_t)mbi.BaseAddress;
+        const std::uintptr_t rsize = (std::uintptr_t)mbi.RegionSize;
+        if (rsize == 0) break;
+
+        const DWORD prot = mbi.Protect;
+        const bool readable = (mbi.State == MEM_COMMIT) &&
+                              (prot & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                       PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+        // 单块超过 256 MB 的多半是异常映射，跳过以免长时间占用
+        if (readable && rsize <= 0x10000000) {
+            const unsigned char* p = (const unsigned char*)rbase;
+            __try {
+                for (std::uintptr_t i = 0; i + 5 <= rsize; ++i) {
+                    if (p[i] == want[0] && p[i + 1] == want[1] && p[i + 2] == want[2] &&
+                        p[i + 3] == want[3] && p[i + 4] == want[4]) {
+                        if (nh < 8) hits[nh++] = (std::uint32_t)(rbase + i);
+                        if (nh >= 8) break;
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                // 这块读保护有问题，跳过
+            }
+        }
+        const std::uintptr_t next = rbase + rsize;
+        if (next <= addr) break;
+        addr = next;
+        if (nh >= 8) break;
+    }
+
+    if (nh == 0) {
+        RawLog("reloc: 全内存没找到原版 call —— 真实代码可能被加密/压缩成非原样，或壳会二次改动");
+        return;
+    }
+
+    // 优先选「命中 +5 处是 84 C0」的那个（原版 call 后面紧跟 test al,al）
+    for (int i = 0; i < nh; ++i) {
+        unsigned char nxt[2] = {0, 0};
+        bool ok = false;
+        __try {
+            const unsigned char* q = (const unsigned char*)(std::uintptr_t)(hits[i] + 5);
+            nxt[0] = q[0];
+            nxt[1] = q[1];
+            ok = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        if (ok && nxt[0] == 0x84 && nxt[1] == 0xC0) {
+            best = hits[i];
+            break;
+        }
+    }
+    if (!best) best = hits[0];
+
+    const std::int32_t delta = (std::int32_t)((std::intptr_t)best - (std::intptr_t)0x004D9427);
+    g_hookTarget = best;
+    g_resumeAddr = (std::uint32_t)((std::intptr_t)0x004D942C + delta);
+    g_vanillaCall = (std::uint32_t)((std::intptr_t)0x0070D8F0 + delta);
+
+    std::snprintf(buf, sizeof(buf),
+                  "reloc: 命中 %d 处，采用 0x%08X（delta=%s%X）→ hook 点 0x%08X / 跳回 0x%08X / 补调 0x%08X",
+                  nh, (unsigned)best, delta < 0 ? "-" : "+",
+                  (unsigned)(delta < 0 ? -delta : delta),
+                  (unsigned)g_hookTarget, (unsigned)g_resumeAddr, (unsigned)g_vanillaCall);
+    RawLog(buf);
+}
+
 // ============================================================
 // v0.9.0：自己做 inline hook，彻底绕开 Syringe 的 .inj
 //
@@ -1804,18 +1944,8 @@ EXPORT_FUNC(AutoCrate_Tick) {
 //
 // 覆盖 5 字节（原 call），跳回 0x004D942C；原 call 的语义由 thunk 用函数指针补调，
 // 返回值经 g_retEax 带回 EAX —— 后续 `84 C0 / test al,al` 照旧生效。
-// ============================================================
-
-static std::uint32_t g_hookTarget = 0x004D9427;    // 被我们覆盖的 call 指令起始地址
-static std::uint32_t g_retEax = 0;                  // 原函数返回值（跨寄存器带回）
-static void(__cdecl* g_pfnThunk)(unsigned) = nullptr;
-static volatile LONG g_selfHookInstalled = 0;
-
-static bool BytesEq(const unsigned char* a, const unsigned char* b, int n) {
-    for (int i = 0; i < n; ++i)
-        if (a[i] != b[i]) return false;
-    return true;
-}
+// （v0.9.1：g_hookTarget / g_retEax / g_pfnThunk / g_selfHookInstalled / BytesEq
+//   已提前到本文件 v0.9.1 块之前定义，这里不再重复）
 
 // thunk 主体：顺序与原 AutoCrate_Tick 完全一致（先补调、再自己的事）
 static void __cdecl CrateTickThunk(unsigned self) {
@@ -2098,7 +2228,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.0 已进入 gamemd.exe 进程（线程已接管，自己装 hook）");
+    RawLog("load: AutoCrateHook v0.9.1 已进入 gamemd.exe 进程（线程已接管，自己装 hook + 重定位自救）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -2135,6 +2265,7 @@ static bool ThreadPrologue() {
     // 8) v0.9.0：先报节布局（回答 map_obj 为何 RESERVE），再自己装 hook。
     // 顺序不能反 —— InstallSelfHook 要先看到现场字节，才能判断该不该接管。
     LogSectionProbe();
+    AdaptToRelocatedExe();   // v0.9.1：壳/重定位时全内存找真实 call，并平移所有地址
     InstallSelfHook();
     return true;
 }
