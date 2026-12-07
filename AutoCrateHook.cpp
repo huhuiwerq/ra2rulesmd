@@ -1,11 +1,25 @@
-// AutoCrateHook.cpp  v0.4.0  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.4.1  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.4.0
+//  ★ 版本标记：v0.4.1
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.4.0” 开头
-//       · 文件大小约 52 KB（v0.3.3 ~ v0.3.20 的文件都比它小）
-//       · 日志里会出现 “mouse:” 行（只有 v0.4.0 起才有）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.4.1” 开头
+//       · 文件大小约 57 KB（v0.3.3 ~ v0.4.0 的文件都比它小）
+//       · 日志里会出现 “mouse:” 行（v0.4.0 起才有；v0.4.1 起即使 ini 里
+//         没写 mode / [mouse] 段也默认走鼠标，不再被 write=0 挡住）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.4.1 修「鼠标一次都没点」：
+//      实机日志（10:31:11）里 `write=0` 出现 16 次、`mouse:` 出现 0 次，
+//      原因是两处默认值叠加 ——
+//        ① `[exec] mode` 缺省为 "memory"，而游戏目录那份 ini 仍是旧版、
+//           没有 mode 也没有 [mouse] 段，于是走内存分支，tank.addr=0 直接返回；
+//        ② 鼠标分支当时也受 `write` 这个总开关约束，write=0 就什么都不点。
+//      做法：`mode` 缺省改为 "mouse"；鼠标点击改用独立的 `[mouse] enable`
+//            （默认开），`write` 从此只管「写内存」那条老路径。
+//      于是：即使 ini 是旧的、即使箱子链读不到、即使没填 tank.addr，
+//            选中的坦克也会按巡逻方向真的走起来 —— 这正是原本就该有的行为。
+//      另加兜底：锚点没标定时暂用「屏幕中心 ↔ 格(anchor_cell_x, anchor_cell_y)」，
+//            并在日志里明说「位置可能偏，按 [mouse] 说明标一次即可」。
 //
 //  v0.4.0 换驱动方式：游戏内命令（右键点击）+ 警戒，不再写游戏内存
 //      背景：此前靠「写内存字段 dest_off / mission_off」下发移动，这需要
@@ -347,8 +361,8 @@ struct Cfg {
     bool write = false;
     double intervalSec = 0.4;
 
-    // [exec] 执行器模式（v0.4.0）
-    std::string execMode = "memory";   // memory = 写内存字段 / mouse = 右键点击
+    // [exec] 执行器模式（v0.4.0；v0.4.1 起缺省就是 mouse）
+    std::string execMode = "mouse";    // memory = 写内存字段 / mouse = 右键点击
 
     // [mouse] 格子 → 屏幕像素的换算（v0.4.0）
     int tileW = 60;                    // 每格宽（像素），YR 等距投影标准 60x30
@@ -359,6 +373,8 @@ struct Cfg {
     int anchorScreenY = 0;
     bool mouseReturnCenter = true;     // 点完把鼠标送回窗口中心，避免贴着边缘滚动画面
     int clickHoldMs = 30;              // 按下到抬起的间隔（毫秒）
+    bool mouseEnable = true;           // v0.4.1：鼠标下发的独立开关（不再受 [exec] write 约束）
+    bool anchorGuessed = false;        // v0.4.1：锚点是否为兜底默认值
 
     // [guard] 警戒命令（v0.4.0）
     bool guardEnable = true;           // 是否发警戒键
@@ -477,6 +493,22 @@ static bool LoadCfg(Cfg& c) {
     c.anchorScreenY = (int)IniNum("mouse", "anchor_screen_y", c.anchorScreenY);
     c.mouseReturnCenter = IniFlag("mouse", "return_center", c.mouseReturnCenter);
     c.clickHoldMs = (int)IniNum("mouse", "click_hold_ms", c.clickHoldMs);
+    c.mouseEnable = IniFlag("mouse", "enable", c.mouseEnable);
+
+    // v0.4.1 兜底：ini 是旧版（没有 [mouse] 段）时 anchor_screen 全 0，
+    // 先按「屏幕中心 ↔ anchor_cell」猜一个，并明确告知用户位置可能偏。
+    if (c.anchorScreenX == 0 && c.anchorScreenY == 0) {
+        const int sw = GetSystemMetrics(SM_CXSCREEN);
+        const int sh = GetSystemMetrics(SM_CYSCREEN);
+        c.anchorScreenX = sw / 2;
+        c.anchorScreenY = sh / 2;
+        c.anchorGuessed = true;
+        Log("mouse: 锚点未标定，暂用「屏幕中心(%d,%d) ↔ 格(%d,%d)」—— 点击位置可能偏，按 ini 的 [mouse] 说明标一次即可",
+            c.anchorScreenX, c.anchorScreenY, c.anchorCellX, c.anchorCellY);
+    }
+    if (c.execMode == "mouse")
+        Log("mouse: 下发方式 = 鼠标右键点击（独立开关 enable=%d，不受 [exec] write 影响）；请确保已选中坦克且游戏窗口在前台",
+            c.mouseEnable ? 1 : 0);
     c.guardEnable = IniFlag("guard", "enable", c.guardEnable);
     c.guardEvery = IniFlag("guard", "every_time", c.guardEvery);
     {
@@ -709,7 +741,10 @@ static void CacheWindowCenter() {
 }
 
 static bool SendMoveByMouse(Pos xy) {
-    if (!g_cfg.write) return false;          // write 仍是总开关：0 = 只看不动
+    // v0.4.1：改用独立的 [mouse] enable；不再受 [exec] write 约束。
+    // 理由：`write` 的语义是「往游戏内存里写字段」，鼠标点击不属于写内存，
+    // 不该被它连带关掉 —— 否则 write=0 时连巡逻都不动，等于什么都没发生。
+    if (!g_cfg.mouseEnable) return false;
     if (g_cfg.guardEnable) SendInputKey(g_cfg.guardKey);
     int sx = 0, sy = 0;
     if (!CellToScreen(xy, sx, sy)) return false;
@@ -730,8 +765,8 @@ static bool SendMoveByMouse(Pos xy) {
 // ============================================================
 
 static bool SendMove(Pos xy) {
-    if (!g_cfg.write) return false;
     if (g_cfg.execMode == "mouse") return SendMoveByMouse(xy);
+    if (!g_cfg.write) return false;
     if (!g_cfg.tankAddr || !g_cfg.destOff) return false;
     if (!SafeWrite32(g_cfg.tankAddr + (std::uint32_t)g_cfg.destOff,
                      (std::uint32_t)XyCell(xy.first, xy.second)))
@@ -1196,7 +1231,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.4.0 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.4.1 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
