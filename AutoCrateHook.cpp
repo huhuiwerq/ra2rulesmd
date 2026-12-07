@@ -1,11 +1,45 @@
-// AutoCrateHook.cpp  v0.7.2  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.8.2  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.7.2
+//  ★ 版本标记：v0.8.2
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.7.2” 开头
-//       · 全文没有 dest_off / mission_off 写字段（下发只走 MoveTo 虚函数）
-//       · 日志里会出现 hookstate(...) 行
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.8.2” 开头
+//       · 日志里出现 exports: 行（自报导出表，不用 dumpbin）
+//       · 日志里出现 units #N: 行（不填地址也能看出哪些坦克被选中）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.8.2 只加一处保险：
+//      给 LogSelfExports 补前置声明。核对后它本来就「定义 460 / 调用 1728」顺序正确，
+//      不会报 C3861；但这类「先定义、后被更晚函数调用」的自检函数已经引发过三次
+//      同类错误（C2065 g_cfg、C3861 LogHookState），统一加声明成本为零，防挪动。
+//
+//  v0.8.1 补一项自检（导出名）：
+//      hook 装不上的原因除了 DllMain 太重，另一个高频原因是「.inj 里的名字在
+//      导出表里不存在」。现在 DLL 自己解析自身 PE 导出表并写进日志：
+//        exports: AutoCrate_Tick=有  _AutoCrate_Tick@4=有  → .inj 应写 4D9427=AutoCrate_Tick,5
+//      这样不必装 Visual Studio、也不必跑 dumpbin /exports，日志就能回答。
+//     若打出来是「AutoCrate_Tick=无」，.inj 第一行改成 4D9427=_AutoCrate_Tick@4,5。
+//
+//  v0.8.0 按参考实现 v29 的形态改三处（目标：让 hook 真正装上）：
+//      ① DllMain 极简化。v29 的 DllMain 只有一行日志，它就能被 FindDLLs 识别并挂钩；
+//         我们这边在 DllMain 里做了写多次日志、PIN、CreateMutex、_beginthreadex，
+//         探测式加载时这些开销很可能是「DLL 不进 Recognized 名单」的原因。
+//         现在 DllMain 只留「记句柄 + _beginthreadex」，其余搬进 ThreadPrologue()。
+//      ② .inj 回到 v29 实测可用的裸十六进制写法 `4D9427=AutoCrate_Tick,5`
+//         （v0.7.1 改成带 0x 与空格属无依据的猜测，已撤回）。
+//      ③ 新增 units 记录：框选后引擎会给这批单位逐个走 Mission_Enter，钩子每次都能
+//         拿到 ESI。把最近 30 秒出现过的单位地址列出来，就是「哪些坦克被选中」的答案，
+//         不需要预先填 [tank] addr，也不需要 MapClass / UnitClass 的静态地址。
+//
+//  v0.7.3 修「hookstate 读数不可靠」并补地址有效性判据：
+//      实机日志（v0.7.2）里 hookstate 三次读数在 `00 00 00 00 00` 与
+//      `E8 C4 44 23 00` 之间跳，看着像「hook 被清了又装回」。真相是：
+//      ReadProcessMemory 对「未提交(MEM_RESERVE/FREE)」的页会失败或给零值，
+//      单看字节值会把「这个地址根本无效」误判成「hook 被清零」。
+//      现在 ① 新增 LogAddrState()：先 VirtualQuery 打 State/Protect，再读前 16 字节；
+//           ② LogHookState 改成先打页状态，再按 E8 C4 44 23 00 / 全零 / 已改写三态判定；
+//           ③ EnsureInit 末尾对 map_obj / select / 各 crate 候选 / tank 各打一次页状态 ——
+//              同份日志里 `diag-slot: 0087F940=~~`（读失败）已经提示社区偏移可能不适用，
+//              这组 addr(...) 行就是「地址到底是真有效还是根本没提交」的判据。
 //
 //  v0.7.2 修编译错误 + 补一条诊断：
 //      ① C3861: 'LogHookState': identifier not found —— ThreadBodyImpl（约 1490 行）
@@ -380,6 +414,98 @@ static void RawLog(const char* text) {
         WriteFile(h, line, (DWORD)n, &written, nullptr);
     }
     CloseHandle(h);
+}
+
+// v0.7.3：先查页状态，再读字节。
+// 实测教训：ReadProcessMemory 对「未提交」的页会失败或给出全零，单看字节值会把
+// 「这个地址根本无效」误判成「hook 被清零了」。带上 State/Protect 才能定性：
+//   State=COMMIT + 读到 E8 C4 44 23 00 → 地址有效、hook 未装
+//   State=RESERVE / FREE            → 地址无效（社区偏移对这份 exe 不适用）
+//   State=COMMIT 但 Protect=NOACCESS → 有效但被保护
+// v0.8.2：前置声明（保险）。
+// 当前实现里 LogSelfExports 定义在 460 行、调用在 ThreadPrologue（1681 之后），
+// 顺序本来是对的，不会报 C3861。但函数一旦被挪动就会重演 C3861/C2065（已犯三次），
+// 所以对这类「先定义、后被更晚的函数调用」的自检函数统一加声明，成本为零。
+static void LogSelfExports();
+
+static void LogAddrState(const char* tag, std::uint32_t addr) {
+    char buf[300];
+    if (!addr) {
+        std::snprintf(buf, sizeof(buf), "addr(%s): 未配置(0) —— 这一项目前不参与工作", tag);
+        RawLog(buf);
+        return;
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((LPCVOID)(std::uintptr_t)addr, &mbi, sizeof(mbi)) == 0) {
+        std::snprintf(buf, sizeof(buf), "addr(%s): 0x%08X VirtualQuery 失败 err=%lu",
+                      tag, addr, (unsigned long)GetLastError());
+        RawLog(buf);
+        return;
+    }
+    const char* st = (mbi.State == MEM_COMMIT) ? "COMMIT"
+                    : (mbi.State == MEM_RESERVE) ? "RESERVE"
+                    : (mbi.State == MEM_FREE) ? "FREE" : "?";
+    std::snprintf(buf, sizeof(buf), "addr(%s): 0x%08X State=%-7s Protect=0x%lX",
+                  tag, addr, st, (unsigned long)mbi.Protect);
+    RawLog(buf);
+
+    if (mbi.State != MEM_COMMIT) return;   // 未提交就别读，读了也是零
+
+    std::uint32_t w[4] = {0};
+    SIZE_T got = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)addr, w, 16, &got) && got == 16) {
+        std::snprintf(buf, sizeof(buf), "addr(%s): 前 16 字节 %08X %08X %08X %08X", tag, w[0], w[1], w[2], w[3]);
+        RawLog(buf);
+    } else {
+        std::snprintf(buf, sizeof(buf), "addr(%s): 16 字节读取失败（保护或跨页）", tag);
+        RawLog(buf);
+    }
+}
+
+// v0.8.1：把自身 PE 导出表写进日志。
+// 目的：用户不用装 Visual Studio、不用跑 dumpbin /exports，也能确认
+// .inj 里那个名字到底在不在导出表里 —— 这是 hook 装不上的另一个高频原因。
+// 判读：
+//   含 AutoCrate_Tick       → .inj 用无修饰名（当前写法）
+//   只有 _AutoCrate_Tick@4  → .inj 要改成 _AutoCrate_Tick@4,5（stdcall 修饰名）
+static void LogSelfExports() {
+    __try {
+        const std::uintptr_t base = (std::uintptr_t)g_hinst;
+        if (!base) { RawLog("exports: g_hinst 为空，跳过"); return; }
+        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) { RawLog("exports: 自身 DOS 头异常"); return; }
+        const IMAGE_NT_HEADERS32* nt =
+            (const IMAGE_NT_HEADERS32*)(base + (std::uintptr_t)dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) { RawLog("exports: 自身 NT 头异常"); return; }
+        const IMAGE_DATA_DIRECTORY dir =
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dir.VirtualAddress || !dir.Size) {
+            RawLog("exports: 本 DLL 没有导出表 —— .inj 里的名字永远找不到，hook 必然装不上");
+            return;
+        }
+        const IMAGE_EXPORT_DIRECTORY* ex = (const IMAGE_EXPORT_DIRECTORY*)(base + dir.VirtualAddress);
+        const DWORD* nameRvas = (const DWORD*)(base + ex->AddressOfNames);
+        bool plain = false;
+        bool mangled = false;
+        char buf[300];
+        int off = std::snprintf(buf, sizeof(buf), "exports: 共 %u 个导出名:",
+                                (unsigned)ex->NumberOfNames);
+        for (DWORD i = 0; i < ex->NumberOfNames; ++i) {
+            const char* nm = (const char*)(base + nameRvas[i]);
+            if (std::strcmp(nm, "AutoCrate_Tick") == 0) plain = true;
+            if (std::strcmp(nm, "_AutoCrate_Tick@4") == 0) mangled = true;
+            if (i < 6 && off < (int)sizeof(buf) - 40)
+                off += std::snprintf(buf + off, sizeof(buf) - (size_t)off, " %s", nm);
+        }
+        RawLog(buf);
+        std::snprintf(buf, sizeof(buf),
+                      "exports: AutoCrate_Tick=%s  _AutoCrate_Tick@4=%s  → .inj 应写 %s",
+                      plain ? "有" : "无", mangled ? "有" : "无",
+                      plain ? "4D9427=AutoCrate_Tick,5" : "4D9427=_AutoCrate_Tick@4,5");
+        RawLog(buf);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        RawLog("exports: 解析自身导出表时出现异常（已吞掉，不影响游戏）");
+    }
 }
 
 static void Log(const char* fmt, ...) {
@@ -994,6 +1120,17 @@ struct BotState {
 
 static BotState g_bot;
 
+// v0.8.0（按 v29 的做法）：不填任何地址也能知道「哪些坦克被框选/被下命令」。
+// 原理：框选后引擎会给这批单位逐个走 Mission_Enter，钩子每次都能拿到 ESI = 单位对象。
+// 所以只要记录「最近出现过哪些单位地址」，就等于拿到了被选中目标的清单 ——
+// 不需要 [tank] addr，也不需要 MapClass/UnitClass 的静态地址。
+static std::map<std::uint32_t, DWORD> g_seenUnits;   // 单位地址 → 最后出现 tick
+
+static void NoteUnitSeen(std::uint32_t self) {
+    if (!self) return;
+    g_seenUnits[self] = GetTickCount();
+}
+
 static bool ReadTankPos(Pos& out) {
     const std::uint32_t addr = ActiveTankAddr();
     if (!addr) return false;
@@ -1274,6 +1411,22 @@ static void EnsureInit() {
 
     if (!g_cfg.tankAddr) Log("注意：tank.addr 还是 0；v0.6.0 由 hook 给的选中单位驱动，可以留空");
     if (!g_cfg.write) Log("注意：exec.write=0，只算不动（先确认 moveto_vt_off 正确再开）");
+
+    // v0.7.3：把关键地址的页状态一次打全。实机已经出现 `diag-slot: 0087F940=~~`
+    // （读失败），说明社区那套偏移未必适用于这份 Ares 3.0 的 exe ——
+    // 下面这组 addr(...) 行就是判据：State=RESERVE/FREE 即该地址无效，必须标定。
+    LogAddrState("map_obj", g_cfg.mapObj);
+    LogAddrState("select", g_cfg.selectAddr);
+    if (!g_cfg.crateOffCands.empty()) {
+        for (std::size_t i = 0; i < g_cfg.crateOffCands.size(); ++i) {
+            char tag[40];
+            std::snprintf(tag, sizeof(tag), "crate+0x%X", (unsigned)g_cfg.crateOffCands[i]);
+            LogAddrState(tag, g_cfg.mapObj + (std::uint32_t)g_cfg.crateOffCands[i]);
+        }
+    } else {
+        LogAddrState("crate(单值)", g_cfg.mapObj + (std::uint32_t)g_cfg.crateOff);
+    }
+    if (g_cfg.tankAddr) LogAddrState("tank", g_cfg.tankAddr);
 }
 
 // 热键：边沿触发，按住不连发
@@ -1392,6 +1545,26 @@ static void StepIfDue() {
                 Log("diag-tank #%d: lepton x=%u y=%u → cell %d,%d（若与坦克实际所在格不符，说明 off_x/off_y 不对）",
                     beatNo, xr, yr, LeptonToCell(xr), LeptonToCell(yr));
         }
+
+        // v0.8.0：最近 30 秒出现过的单位地址 —— 「哪些坦克被框选/被命令」的直接证据，
+        // 不需要任何 ini 地址。框选一批坦克后，这批地址就会在这里列出来；
+        // 把其中一辆的地址填进 [tank] addr，就完成了「指定坦克」这一步。
+        {
+            const DWORD cutoff = now - 30000;
+            std::string ulist;
+            int un = 0;
+            for (std::map<std::uint32_t, DWORD>::iterator it = g_seenUnits.begin();
+                 it != g_seenUnits.end(); ) {
+                if ((long)(it->second - cutoff) < 0) { it = g_seenUnits.erase(it); continue; }
+                char one[16];
+                std::snprintf(one, sizeof(one), " %08X", it->first);
+                ulist += one;
+                ++un;
+                ++it;
+            }
+            if (un) Log("units #%d: 最近30秒 %d 个单位（被框选/被命令的）:%s",
+                        beatNo, un, ulist.c_str());
+        }
     }
 
     InterlockedExchange(&s_stepLock, 0);   // v0.6.0：释放步进锁
@@ -1431,6 +1604,11 @@ EXPORT_FUNC(AutoCrate_Tick) {
     if (g_vanillaCall && self)
         ret = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
     R->EAX((std::uint32_t)ret);
+
+    // v0.8.0：记下这次拿到的是哪个单位。
+    // 框选之后引擎会给这批单位逐个走 Mission_Enter，于是这批地址自然浮出来 ——
+    // 这就是「哪些坦克被选中」的答案，且完全不需要事先填地址。
+    NoteUnitSeen((std::uint32_t)self);
 
     // 自己的逻辑放在补调之后：先看警戒，再步进
     CheckGuard((std::uint32_t)self);
@@ -1506,6 +1684,65 @@ static void RawBootLog(const char* text) {
     CloseHandle(h);
 }
 
+// v0.8.0：DllMain 里只留「记句柄 + 起线程」，其余全部搬到线程里做。
+// 为什么（本轮关键推断）：Syringe 的 FindDLLs 会先「探测式」LoadLibrary 目录里每个
+// DLL 来识别插件；DllMain 里做得越重，那一次越可能慢或被判定异常 →
+// 该 DLL 不进 Recognized 名单 → 它的 .inj 不被应用 → hook 一次都不调用。
+// 参考实现 v29 的 DllMain 只有一行日志，它就能被正常识别并挂钩。
+static bool ThreadPrologue() {
+    // 1) 先算路径 —— RawLog 依赖 g_logPath，以前这步在 DllMain 里
+    char exe[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    char* slash = std::strrchr(exe, '\\');
+    if (slash) *(slash + 1) = '\0';
+    else exe[0] = '\0';
+    std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
+    std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
+
+    // 2) 命名互斥体判重：跨模块实例共享。第二次加载的线程在这里静默退出，
+    //    否则两个线程都跑、日志整份翻倍（v0.7.1 之前的实测现象）。
+    static HANDLE s_onceMutex = nullptr;
+    s_onceMutex = CreateMutexA(nullptr, FALSE, "Local\\AutoCrateHook_Worker_v1");
+    const DWORD onceErr = GetLastError();
+    if (!s_onceMutex || onceErr == ERROR_ALREADY_EXISTS) {
+        if (s_onceMutex) { CloseHandle(s_onceMutex); s_onceMutex = nullptr; }
+        return false;
+    }
+
+    // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
+    RawLog("load: AutoCrateHook v0.8.2 已进入 gamemd.exe 进程（线程已接管，DllMain 保持最轻）");
+    {
+        char buf[MAX_PATH + 32];
+        std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
+        RawLog(buf);
+        std::snprintf(buf, sizeof(buf), "load: 日志 = %s", g_logPath);
+        RawLog(buf);
+    }
+
+    // 4) 钉住模块，防 FreeLibrary 把线程的指令页撤走（v0.3.17 的意义）
+    {
+        HMODULE hSelf = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               (LPCSTR)g_hinst, &hSelf)) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "pin: 已钉住本模块（base=0x%p），FreeLibrary 不会再卸载它",
+                          (void*)hSelf);
+            RawLog(buf);
+        } else {
+            RawLog("pin: 钉住失败 —— 线程仍可能被卸载打断");
+        }
+    }
+
+    // 5) 先自报导出表：确认 .inj 里那个名字到底存不存在（hook 装不上的高频原因）
+    LogSelfExports();
+
+    // 6) hook 现场：若 Syringe 已应用 .inj，0x4D9427 此刻应已被改写
+    LogHookState("thread-start");
+    return true;
+}
+
 // 线程主体：这里可以放心用 C++ 对象（std::string 等），
 // 但绝不能自己带 __try —— MSVC 下「需要栈展开的函数」不能用 __try（C2712）。
 // 所以 __try 放在外面的 WorkerThread 里，本函数只负责干活。
@@ -1541,6 +1778,7 @@ static unsigned __stdcall WorkerThread(void*) {
     //   以前线程一崩就带崩整个 gamemd.exe，表现就是「启动不了游戏」。
     //   现在只写一行 thread-crash，线程自己退出，游戏照跑（退回 hook 驱动）。
     __try {
+        if (!ThreadPrologue()) return 0;   // v0.8.0：第二个实例的线程在这里静默退出
         ThreadBodyImpl();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         RawBootLog("thread-crash: 线程内出现异常，已捕获并退出（游戏不受影响，之后只靠 hook 驱动）");
@@ -1554,18 +1792,26 @@ static unsigned __stdcall WorkerThread(void*) {
 // 会把它改成 jmp/call 到 trampoline，首字节或目标必然变化。
 // 有了这一行，不必再靠 hb: 有没有出现来反推。
 static void LogHookState(const char* when) {
+    // v0.7.3：先打页状态。实测 ReadProcessMemory 对未提交页会给出全零，
+    // 单看字节值会把「地址无效」误读成「hook 被清零」。
+    LogAddrState(when, 0x004D9427);
+
     unsigned char b[5] = {0};
     SIZE_T got = 0;
-    if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)0x004D9427, b, 5, &got) && got == 5) {
-        char buf[240];
-        std::snprintf(buf, sizeof(buf),
-                      "hookstate(%s): 0x4D9427 = %02X %02X %02X %02X %02X"
-                      "（原版 E8 C4 44 23 00；不同即已被改写=hook 装上了）",
-                      when, b[0], b[1], b[2], b[3], b[4]);
-        RawLog(buf);
-    } else {
-        RawLog("hookstate: 读 0x4D9427 失败（地址不可读，可能是别的 exe）");
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)0x004D9427, b, 5, &got) || got != 5) {
+        RawLog("hookstate: 0x4D9427 读取失败 —— 若上一行 State 是 RESERVE/FREE，说明该地址无效");
+        return;
     }
+    const bool vanilla = (b[0] == 0xE8 && b[1] == 0xC4 && b[2] == 0x44 && b[3] == 0x23 && b[4] == 0x00);
+    const bool allZero = (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0);
+    char buf[280];
+    std::snprintf(buf, sizeof(buf),
+                  "hookstate(%s): 0x4D9427 = %02X %02X %02X %02X %02X → %s",
+                  when, b[0], b[1], b[2], b[3], b[4],
+                  vanilla ? "原版 call 0x70D8F0（hook 未装）"
+                          : (allZero ? "全零（看上一行 State，多半是未提交页）"
+                                     : "已被改写（hook 装上了）"));
+    RawLog(buf);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
@@ -1577,103 +1823,21 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         //   表现就是「启动不了游戏」（v0.3.14 的坑）。
         OutputDebugStringA("[AutoCrateHook] DLL_PROCESS_ATTACH\n");
 
-        // ---- 加载即留痕（v0.3.12 起）----
-        // 以前日志只在 hook 被调用后才写：一旦 hook 没装上，日志文件根本不会出现，
-        // 看起来就是「DLL 没起作用」，分不清是没加载还是加载了没挂钩。
-        // 现在 DllMain 一进来就把路径算好、写一行 —— 日志文件存在与否本身就是判据。
-        char exe[MAX_PATH] = {0};
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        char* slash = std::strrchr(exe, '\\');
-        if (slash) {
-            *(slash + 1) = '\0';
-        } else {
-            exe[0] = '\0';
-        }
-        std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
-        std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
-
-        RawLog("load: AutoCrateHook v0.7.2 已进入 gamemd.exe 进程（DllMain 已执行）");
-        {
-            char buf[MAX_PATH + 32];
-            std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
-            RawLog(buf);
-            std::snprintf(buf, sizeof(buf), "load: 日志 = %s", g_logPath);
-            RawLog(buf);
-        }
-
-        // ---- v0.3.17：把自己钉在进程里，防止被 FreeLibrary 卸载 ----
-        // 为什么要这么做：v0.3.16 的 WorkerThread 第一句就是纯 Win32 的
-        // RawBootLog（不碰 CRT，g_logPath 也已算好），可日志里连 thread-boot:
-        // 都没有 —— 说明线程函数一行都没执行，而不是执行时崩了。
-        // DllMain 里建好的线程要等 loader lock 释放才真正开始跑；如果这期间
-        // DLL 被 FreeLibrary 探测性卸掉（v0.3.13 日志里 load: 出现过同秒两遍，
-        // 就是探测 + 正式各加载一次），线程启动时指令页已撤销，于是静默消失。
-        // PIN 之后引用计数永久 +1，FreeLibrary 不再真正卸载，线程代码始终有效。
-        {
-            HMODULE hSelf = nullptr;
-            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                   (LPCSTR)hinst, &hSelf)) {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf),
-                              "pin: 已钉住本模块（base=0x%p），FreeLibrary 不会再卸载它",
-                              (void*)hSelf);
-                RawLog(buf);
-            } else {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf),
-                              "pin: 钉住失败（err=%lu）—— 线程仍可能被卸载打断",
-                              (unsigned long)GetLastError());
-                RawLog(buf);
-            }
-        }
-
-        // v0.7.1：进 DllMain 时就打一次 hook 现场。若此刻已是 E9/其他 → Syringe
-        // 在加载我们之前就已改写（hook 正常）；若仍是 E8 C4 44 23 00 → 还没装。
-        LogHookState("attach");
-
-#if AUTOCRATE_USE_THREAD
-        // v0.3.18：改用 _beginthreadex，不用 CreateThread。
-        // CreateThread 不初始化 CRT 的每线程数据（/MT 静态 CRT 下尤其危险），
-        // 线程可能在真正进入 WorkerThread 之前就崩掉 —— 这正是 v0.3.14 ~ v0.3.17
-        // 一路「有 load:、没有 thread-boot:」最可能的解释之一。
-        // _beginthreadex 会先把这个线程的 CRT 数据准备好，再交给 CreateThread。
+        // v0.8.0：DllMain 里只做两件事 —— 记句柄、起线程。
+        // 写日志 / PIN 模块 / 命名互斥体判重 / 读 ini 全部搬进 ThreadPrologue。
         //
-        // v0.3.19：加单实例保护。
-        // 实机日志里两个 tid（17684 / 14116）同时跑、每行都写两遍 —— 说明两次
-        // DLL_PROCESS_ATTACH 各建了一个线程，PIN 之后两个都活着，于是巡逻指令
-        // 被重复下达、下达/巡逻计数各算两遍。
-        // InterlockedExchange 抢一个一次性标志：只有第一个 ATTACH 能建线程。
-        // v0.7.1：改用「命名互斥体」做单实例保护。
-        // v0.3.19 那个 InterlockedExchange 标志只在本模块实例内有效；实机日志证明
-        // Syringe 会加载出两个独立的模块映像（各自 BSS 独立），两次 ATTACH 都看到
-        // g_worker_started==0，于是各建一个线程，日志整份翻倍。
-        // 命名互斥体是内核对象，跨模块实例共享，才能真正拦住第二个。
-        {
-            static HANDLE s_onceMutex = nullptr;
-            s_onceMutex = CreateMutexA(nullptr, FALSE, "Local\\AutoCrateHook_Worker_v1");
-            const DWORD onceErr = GetLastError();
-            if (!s_onceMutex || onceErr == ERROR_ALREADY_EXISTS) {
-                if (s_onceMutex) { CloseHandle(s_onceMutex); s_onceMutex = nullptr; }
-                RawLog("load: 已有工作线程在跑（命名互斥体），跳过重复创建");
-            } else {
-                unsigned threadId = 0;
-                uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
-                if (th) {
-                    g_thread = (HANDLE)th;
-                    char buf[256];
-                    std::snprintf(buf, sizeof(buf),
-                                  "load: 工作线程已创建（_beginthreadex, tid=%u），3 秒后开始工作（不依赖 hook）",
-                                  threadId);
-                    RawLog(buf);
-                    RawLog("load: 线程第一句会写 thread-boot:；若始终没有这一行，说明线程没能执行");
-                } else {
-                    RawLog("load: _beginthreadex 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
-                }
-            }
+        // 为什么必须变轻（本轮关键推断）：Syringe 的 FindDLLs 会先「探测式」
+        // LoadLibrary 目录里每个 DLL 来识别插件；DllMain 里做得越重（多次写文件、
+        // PIN、建内核对象），那次探测越可能慢或被判异常 → 该 DLL 不进 Recognized
+        // 名单 → 它的 .inj 不被应用 → hook 一次都不调用。这正是我们十几版
+        // 「有 load:、没有 hb:」的形态。参考实现 v29 的 DllMain 只有一行日志，
+        // 它就能被正常识别并挂钩（FindDLLs: Recognized DLL: "BoardingDistance.dll"）。
+#if AUTOCRATE_USE_THREAD
+        if (InterlockedExchange(&g_worker_started, 1) == 0) {
+            unsigned threadId = 0;
+            uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
+            if (th) g_thread = (HANDLE)th;
         }
-#else
-        RawLog("load: 工作线程已按编译开关关闭（AUTOCRATE_USE_THREAD=0），只靠 hook 驱动");
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
         // 卸载时只置标志，绝不在加载器锁里等线程（等锁会挂住游戏退出）。
