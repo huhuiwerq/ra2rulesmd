@@ -1,11 +1,25 @@
-// AutoCrateHook.cpp  v0.3.20  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.4.0  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.3.20
+//  ★ 版本标记：v0.4.0
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.3.20” 开头
-//       · 文件大小约 46 KB（v0.3.3 ~ v0.3.19 的文件都比它小）
-//       · 日志里会出现 “diag-slot” / “diag-tank”（只有 v0.3.20 起才有）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.4.0” 开头
+//       · 文件大小约 52 KB（v0.3.3 ~ v0.3.20 的文件都比它小）
+//       · 日志里会出现 “mouse:” 行（只有 v0.4.0 起才有）
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.4.0 换驱动方式：游戏内命令（右键点击）+ 警戒，不再写游戏内存
+//      背景：此前靠「写内存字段 dest_off / mission_off」下发移动，这需要
+//      tank.addr 与两个偏移全对；而这两个偏移在这个 exe 里同样没法标定，
+//      且写错字段会把单位写进非法状态。
+//      新做法（用户提的方案）：
+//        ① 玩家在游戏里自己选中那辆坦克（或任意车辆）—— 程序不读它的对象地址；
+//        ② 程序每个决策周期先发一次警戒键（默认 G），让坦克保持警戒、遇敌自动反击；
+//        ③ 需要去某个箱子时，把「格坐标」换算成屏幕像素，发一次真实右键点击，
+//           由游戏自己的寻路与任务系统把坦克开过去，到格后箱子被拾取；
+//        ④ 程序看着箱子从链表里消失，就算捡成功 —— 与旧逻辑完全一致。
+//      收益：不写游戏内存（崩不了、也不会被判非法状态），少标定两个偏移；
+//      代价：要标定一次「格子 → 屏幕」的锚点（[mouse] 段四个值 + tile 尺寸）。
+//      半径过滤：读不到坦克位置时自动退化为「全图按坐标顺序捡」，不再依赖 tank.addr。
 //
 //  v0.3.20 加标定诊断（不改任何行为）：
 //      v0.3.19 的 670 行实机日志里，`箱子 0 个` 出现 167/167 次、坦克位置
@@ -333,6 +347,24 @@ struct Cfg {
     bool write = false;
     double intervalSec = 0.4;
 
+    // [exec] 执行器模式（v0.4.0）
+    std::string execMode = "memory";   // memory = 写内存字段 / mouse = 右键点击
+
+    // [mouse] 格子 → 屏幕像素的换算（v0.4.0）
+    int tileW = 60;                    // 每格宽（像素），YR 等距投影标准 60x30
+    int tileH = 30;                    // 每格高（像素）
+    int anchorCellX = 0;               // 标定用：已知格的格坐标
+    int anchorCellY = 0;
+    int anchorScreenX = 0;             // 标定用：该格在屏幕上的像素位置
+    int anchorScreenY = 0;
+    bool mouseReturnCenter = true;     // 点完把鼠标送回窗口中心，避免贴着边缘滚动画面
+    int clickHoldMs = 30;              // 按下到抬起的间隔（毫秒）
+
+    // [guard] 警戒命令（v0.4.0）
+    bool guardEnable = true;           // 是否发警戒键
+    int guardKey = 'G';                // 警戒键（虚拟键码，默认 G=0x47）
+    bool guardEvery = true;            // true = 每次下发前都发一次；false = 只发一次
+
     // [hook]
     std::uint32_t resumeAddr = 0x004D942C;
     std::uint32_t vanillaCall = 0x0070D8F0;
@@ -429,6 +461,28 @@ static bool LoadCfg(Cfg& c) {
     c.mission = (int)IniNum("exec", "mission", c.mission);
     c.write = IniFlag("exec", "write", c.write);
     c.intervalSec = IniDbl("exec", "interval", c.intervalSec);
+
+    // v0.4.0：[exec] mode / [mouse] / [guard]
+    {
+        std::string m = IniStr("exec", "mode", "memory");
+        for (char& ch : m)
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        c.execMode = (m == "mouse") ? "mouse" : "memory";
+    }
+    c.tileW = (int)IniNum("mouse", "tile_w", c.tileW);
+    c.tileH = (int)IniNum("mouse", "tile_h", c.tileH);
+    c.anchorCellX = (int)IniNum("mouse", "anchor_cell_x", c.anchorCellX);
+    c.anchorCellY = (int)IniNum("mouse", "anchor_cell_y", c.anchorCellY);
+    c.anchorScreenX = (int)IniNum("mouse", "anchor_screen_x", c.anchorScreenX);
+    c.anchorScreenY = (int)IniNum("mouse", "anchor_screen_y", c.anchorScreenY);
+    c.mouseReturnCenter = IniFlag("mouse", "return_center", c.mouseReturnCenter);
+    c.clickHoldMs = (int)IniNum("mouse", "click_hold_ms", c.clickHoldMs);
+    c.guardEnable = IniFlag("guard", "enable", c.guardEnable);
+    c.guardEvery = IniFlag("guard", "every_time", c.guardEvery);
+    {
+        const long gk = IniNum("guard", "key", (long)c.guardKey);
+        if (gk > 0 && gk < 256) c.guardKey = (int)gk;
+    }
 
     c.resumeAddr = (std::uint32_t)IniNum("hook", "resume_addr", (long)c.resumeAddr);
     c.vanillaCall = (std::uint32_t)IniNum("hook", "vanilla_call", (long)c.vanillaCall);
@@ -572,11 +626,112 @@ static bool PatrolTarget(Pos pos, Pos dir, int steps, Pos& out, Pos& outDir) {
 }
 
 // ============================================================
-// 下发移动（进程内直接写字段；write=false 时只看不动）
+// v0.4.0：游戏内命令驱动（鼠标右键点击 + 警戒键），全程不写游戏内存
+//
+// 为什么不写内存：写 dest_off / mission_off 需要两个偏移全对，写错就是把单位
+// 写进非法状态；而右键点击交给游戏自己的寻路与任务系统，只要求「格 → 屏幕像素」
+// 换算对得上。
+//
+// 换算用 YR 的等距投影：
+//     sx = originX + (cx - cy) * tileW/2
+//     sy = originY + (cx + cy) * tileH/2
+// originX/originY 不需要你去量，由 ini 的一个锚点反推：
+//     你告诉它「格 (ax,ay) 在屏幕 (sx,sy)」这两个对应关系即可。
+// ============================================================
+
+static void ComputeScreenOrigin(int& ox, int& oy) {
+    const int hw = g_cfg.tileW / 2;
+    const int hh = g_cfg.tileH / 2;
+    ox = g_cfg.anchorScreenX - (g_cfg.anchorCellX - g_cfg.anchorCellY) * hw;
+    oy = g_cfg.anchorScreenY - (g_cfg.anchorCellX + g_cfg.anchorCellY) * hh;
+}
+
+static bool CellToScreen(Pos p, int& sx, int& sy) {
+    if (g_cfg.tileW <= 0 || g_cfg.tileH <= 0) return false;
+    int ox = 0, oy = 0;
+    ComputeScreenOrigin(ox, oy);
+    const int hw = g_cfg.tileW / 2;
+    const int hh = g_cfg.tileH / 2;
+    sx = ox + (p.first - p.second) * hw;
+    sy = oy + (p.first + p.second) * hh;
+    return true;
+}
+
+static void SendInputMoveTo(int sx, int sy) {
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+    if (sw < 2 || sh < 2) return;
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    in.mi.dx = (LONG)((long long)sx * 65535 / (sw - 1));
+    in.mi.dy = (LONG)((long long)sy * 65535 / (sh - 1));
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+static void SendInputClick(bool right, int holdMs) {
+    INPUT in[2] = {};
+    in[0].type = INPUT_MOUSE;
+    in[0].mi.dwFlags = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+    in[1].type = INPUT_MOUSE;
+    in[1].mi.dwFlags = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in[0], sizeof(INPUT));
+    if (holdMs > 0) Sleep((DWORD)holdMs);
+    SendInput(1, &in[1], sizeof(INPUT));
+}
+
+static void SendInputKey(int vk) {
+    INPUT in[2] = {};
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = (WORD)vk;
+    in[1].type = INPUT_KEYBOARD;
+    in[1].ki.wVk = (WORD)vk;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(1, &in[0], sizeof(INPUT));
+    if (g_cfg.clickHoldMs > 0) Sleep((DWORD)g_cfg.clickHoldMs);
+    SendInput(1, &in[1], sizeof(INPUT));
+}
+
+// 点完把鼠标送回窗口中心：YR 的视图会随鼠标贴近屏幕边缘而滚动，
+// 鼠标停在角落会让下一格的换算整体偏掉。
+static int g_winCX = -1, g_winCY = -1;
+
+static void CacheWindowCenter() {
+    HWND h = GetForegroundWindow();
+    if (!h) return;
+    RECT r = {0, 0, 0, 0};
+    if (!GetClientRect(h, &r)) return;
+    if (r.right <= 0 || r.bottom <= 0) return;
+    POINT pt = {r.right / 2, r.bottom / 2};
+    if (!ClientToScreen(h, &pt)) return;
+    g_winCX = pt.x;
+    g_winCY = pt.y;
+}
+
+static bool SendMoveByMouse(Pos xy) {
+    if (!g_cfg.write) return false;          // write 仍是总开关：0 = 只看不动
+    if (g_cfg.guardEnable) SendInputKey(g_cfg.guardKey);
+    int sx = 0, sy = 0;
+    if (!CellToScreen(xy, sx, sy)) return false;
+    CacheWindowCenter();
+    SendInputMoveTo(sx, sy);
+    Sleep(20);
+    SendInputClick(true, g_cfg.clickHoldMs);
+    Log("mouse: 目标格 %d,%d → 屏幕 %d,%d（已右键点击）", xy.first, xy.second, sx, sy);
+    if (g_cfg.mouseReturnCenter && g_winCX > 0 && g_winCY > 0) {
+        Sleep(50);
+        SendInputMoveTo(g_winCX, g_winCY);
+    }
+    return true;
+}
+
+// ============================================================
+// 下发移动（memory = 进程内直接写字段；mouse = 右键点击；write=false 时只看不动）
 // ============================================================
 
 static bool SendMove(Pos xy) {
     if (!g_cfg.write) return false;
+    if (g_cfg.execMode == "mouse") return SendMoveByMouse(xy);
     if (!g_cfg.tankAddr || !g_cfg.destOff) return false;
     if (!SafeWrite32(g_cfg.tankAddr + (std::uint32_t)g_cfg.destOff,
                      (std::uint32_t)XyCell(xy.first, xy.second)))
@@ -674,25 +829,31 @@ static void Tick() {
         return;
     }
 
-    // 2) 半径内找箱子
+    // 2) 找箱子：有坦克位置就按半径过滤；没有（tank.addr 未填）就退化为
+    //    全图按坐标顺序捡 —— v0.4.0 起 mouse 模式不再依赖坦克地址。
     std::vector<Crate> cands;
     for (const Crate& cr : crates) {
         if (cr.cell < 0) continue;
         Pos p = CellXy(cr.cell);
         if (!ValidXy(p)) continue;
-        if (Dist(p, pos, g_cfg.metric) <= (double)g_cfg.radius) {
+        const bool inRange = !live || (Dist(p, pos, g_cfg.metric) <= (double)g_cfg.radius);
+        if (inRange) {
             auto it = st.blacklist.find(cr.addr);
             if (it == st.blacklist.end() || it->second <= now) cands.push_back(cr);
         }
     }
     if (!cands.empty()) {
-        if (g_cfg.order == 0) {
+        if (g_cfg.order == 0 && live) {
             std::sort(cands.begin(), cands.end(), [&](const Crate& a, const Crate& b) {
                 double da = Dist(CellXy(a.cell), pos, g_cfg.metric);
                 double db = Dist(CellXy(b.cell), pos, g_cfg.metric);
                 if (da != db) return da < db;
                 return a.cell < b.cell;
             });
+        } else {
+            // 没有坦克位置时「最近」无从谈起，按格坐标顺序走，保证确定性
+            std::sort(cands.begin(), cands.end(),
+                      [](const Crate& a, const Crate& b) { return a.cell < b.cell; });
         }
         const Crate first = cands[0];
         const Pos xy = CellXy(first.cell);
@@ -1035,7 +1196,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.3.20 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.4.0 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
