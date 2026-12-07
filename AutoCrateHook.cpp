@@ -1,11 +1,18 @@
-// AutoCrateHook.cpp  v0.9.1  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.2  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.1
+//  ★ 版本标记：v0.9.2
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.1” 开头
-//       · 日志里出现 sect: 行（主模块节表，用来判断跑的是不是你以为的那个 exe）
-//       · 日志里出现 selfhook: 行，且现场字节是 E8 C4 44 23 00
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.2” 开头
+//       · 日志里出现 `selfhook: 本次安装目标 = 0xXXXXXXXX（由 reloc 搜索得出）`
+//       · 日志里出现 `selfhook: 已安装` 与 `hb: selfhook 首次进入`
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.9.2 修 v0.9.1 的两个「覆盖」缺陷：
+//      v0.9.1 实机日志已经搜对了 —— `reloc: 命中 1 处，采用 0x0247FADC（delta=+1FA66B5）`，
+//      但随后安装仍报 `0x004D9427 现场 = 00 00 00 00 00`，因为：
+//        ① InstallSelfHook 里 `if (g_cfg.selfHookTarget) g_hookTarget = ...` 又把 ini 值写回去；
+//        ② EnsureInit 里 `g_resumeAddr = g_cfg.resumeAddr` 会把平移后的跳回/补调地址重置。
+//      现在用 g_hookAdapted 标志挡住这两处：适配过就一律不再用 ini 原值覆盖。
 //
 //  v0.9.1 加「加壳版自救」：
 //      v0.9.0 实机发现运行时主模块 SizeOfImage=0x52000（328 KB）、DllChar=0x8100，
@@ -410,6 +417,9 @@ static const int kLepton = 256;      // 每格 256 lepton
 // hook 落点：ini 里可改，默认对应 AutoCrateHook.dll.inj 那一行
 static std::uint32_t g_resumeAddr = 0x004D942C;  // 回调结束后跳回的地址
 static std::uint32_t g_vanillaCall = 0x0070D8F0; // 被覆盖掉的 call，回调里原样补调
+// v0.9.2：1 = 地址已按真实基址平移（加壳版）。放在这里是因为 EnsureInit 也要读它，
+// 而 EnsureInit 在本文件靠前的位置 —— 定义必须早于任何使用，否则又是 C2065。
+static volatile LONG g_hookAdapted = 0;
 
 using Pos = std::pair<int, int>;
 
@@ -1560,8 +1570,12 @@ static void EnsureInit() {
     if (!LoadCfg(g_cfg)) {
         BeatOnce(&g_kick, "配置读取失败，后面只做心跳，不动作");
     }
-    g_resumeAddr = g_cfg.resumeAddr;
-    g_vanillaCall = g_cfg.vanillaCall;
+    // v0.9.2：已按真实基址适配过就不要再用 ini 的原值覆盖 ——
+    // 否则 reloc 算出的「跳回 / 补调」会被重置回 0x004D942C / 0x0070D8F0，整套平移白做。
+    if (!g_hookAdapted) {
+        g_resumeAddr = g_cfg.resumeAddr;
+        g_vanillaCall = g_cfg.vanillaCall;
+    }
 
     // v0.8.4：ini 已读，立刻算 delta —— 后面所有 addr(...) 诊断与实际读取都按它换算
     EnsureRebase();
@@ -1807,6 +1821,7 @@ static std::uint32_t g_retEax = 0;                  // 原函数返回值（跨�
 static void(__cdecl* g_pfnThunk)(unsigned) = nullptr;
 static volatile LONG g_selfHookInstalled = 0;
 static volatile LONG g_relocAdapted = 0;            // v0.9.1：重定位适配只跑一次
+// （v0.9.2：g_hookAdapted 已前移到 g_vanillaCall 附近定义，此处不重复定义）
 
 static bool BytesEq(const unsigned char* a, const unsigned char* b, int n) {
     for (int i = 0; i < n; ++i)
@@ -1922,6 +1937,10 @@ static void AdaptToRelocatedExe() {
     g_resumeAddr = (std::uint32_t)((std::intptr_t)0x004D942C + delta);
     g_vanillaCall = (std::uint32_t)((std::intptr_t)0x0070D8F0 + delta);
 
+    // v0.9.2：置位后，ini 里的原值（0x004D9427 / 0x004D942C / 0x0070D8F0）不再覆盖这三项。
+    // v0.9.1 就是漏了这一步 —— 日志已算出 0x0247FADC，却又被 ini 值抹回去，白忙一场。
+    InterlockedExchange(&g_hookAdapted, 1);
+
     std::snprintf(buf, sizeof(buf),
                   "reloc: 命中 %d 处，采用 0x%08X（delta=%s%X）→ hook 点 0x%08X / 跳回 0x%08X / 补调 0x%08X",
                   nh, (unsigned)best, delta < 0 ? "-" : "+",
@@ -2000,8 +2019,15 @@ static bool InstallSelfHook() {
         return false;
     }
     if (InterlockedCompareExchange(&g_selfHookInstalled, 1, 0) != 0) return true;
-    if (g_cfg.selfHookTarget) g_hookTarget = g_cfg.selfHookTarget;
+    if (g_cfg.selfHookTarget && !g_hookAdapted) g_hookTarget = g_cfg.selfHookTarget;
     g_pfnThunk = &CrateTickThunk;
+
+    // v0.9.2：若已适配（加壳版），这里用的一定是搜出来的真实地址，不再被 ini 覆盖
+    char ubuf[260];
+    std::snprintf(ubuf, sizeof(ubuf), "selfhook: 本次安装目标 = 0x%08X（%s）",
+                  (unsigned)g_hookTarget,
+                  g_hookAdapted ? "由 reloc 搜索得出" : "取自 [selfhook] target");
+    RawLog(ubuf);
 
     const unsigned char want[5] = {0xE8, 0xC4, 0x44, 0x23, 0x00};
     unsigned char cur[5] = {0, 0, 0, 0, 0};
@@ -2228,7 +2254,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.1 已进入 gamemd.exe 进程（线程已接管，自己装 hook + 重定位自救）");
+    RawLog("load: AutoCrateHook v0.9.2 已进入 gamemd.exe 进程（自己装 hook；加壳版会先全内存找真实 call）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
