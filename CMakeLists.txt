@@ -1,3 +1,4 @@
+# CMakeLists.txt  v0.6.2  —  红警2 自动捡宝箱 · Syringe 注入版构建脚本
 # ============================================================
 #  CMakeLists.txt — 红警2 自动捡宝箱 · Syringe 注入版
 #
@@ -14,8 +15,8 @@
 #
 #  GitHub Actions：见 .github/workflows/build-dll.yml
 #
-#  注：本文件与 AutoCrateHook.cpp / AutoCrate_SyringeCompat.h / AutoCrateHook.def
-#      放在同一个目录（仓库根）即可。
+#  注：本文件与 AutoCrateHook.cpp 放在同一个目录（仓库根）即可。
+#      v0.3.8 起只有这一个源文件 —— 原来的兼容头与 .def 都已经内联进 cpp。
 # ============================================================
 
 cmake_minimum_required(VERSION 3.20)
@@ -67,7 +68,6 @@ endif()
 
 add_library(AutoCrateHook SHARED
   AutoCrateHook.cpp
-  AutoCrate_SyringeCompat.h
 )
 
 target_include_directories(AutoCrateHook PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -83,11 +83,10 @@ if(MSVC)
     /D_CRT_SECURE_NO_WARNINGS
   )
 
-  # 导出表。CMake 会把 .def 作为链接器输入（等价于 /DEF:）。
-  # 骨架默认只导出 AutoCrateHook_keep_decl，握手函数在源码里是 #if 0。
-  target_sources(AutoCrateHook PRIVATE AutoCrateHook.def)
-  set_property(TARGET AutoCrateHook APPEND PROPERTY LINK_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/AutoCrateHook.def")
+  # 不再需要 .def：导出名由源码里 EXPORT_FUNC 宏的
+  #   __pragma(comment(linker, "/EXPORT:AutoCrate_Tick=_AutoCrate_Tick@4"))
+  # 直接写进链接器，无修饰名和修饰名会同时出现在导出表里。
+  # 这样整个工程只有 AutoCrateHook.cpp 一个源文件。
 
 else()
   target_compile_options(AutoCrateHook PRIVATE -Wall -Wextra)
