@@ -1,11 +1,39 @@
-// AutoCrateHook.cpp  v0.6.3  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.7.2  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.6.3
+//  ★ 版本标记：v0.7.2
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.6.3” 开头
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.7.2” 开头
 //       · 全文没有 dest_off / mission_off 写字段（下发只走 MoveTo 虚函数）
-//       · 全文没有任何鼠标/键盘注入调用
+//       · 日志里会出现 hookstate(...) 行
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.7.2 修编译错误 + 补一条诊断：
+//      ① C3861: 'LogHookState': identifier not found —— ThreadBodyImpl（约 1490 行）
+//         调它，而定义在 DllMain 之前（约 1533 行）。现在在 RawLog 之前加了前置声明。
+//      ② 走查全文件「调用行 < 定义行」的前向引用：只有 LogHookState 一处真错；
+//         ActiveTankAddr 的 321 行是声明（正常），其余函数均先定义后使用。
+//      ③ 线程驱动且 [tank] addr=0 时，CheckGuard 会第一行就 return（if(!self) return），
+//         表现为「一切正常但什么都不做」。现在打一行明确提示并给出两条出路。
+//
+//  v0.7.1 修三处（双线程 / hook 自证 / .inj 语法）：
+//      ① 双线程：v0.3.19 的 InterlockedExchange 单实例标志只在「本模块实例」内有效，
+//         实测 Syringe 会加载出两个独立模块映像（各自 BSS 独立），两次 ATTACH 都看到
+//         标志为 0 → 各建一个线程、日志整份翻倍。改用命名互斥体（内核对象，跨实例）。
+//      ② 新增 LogHookState()：直接读 0x004D9427 的 5 字节（原版 E8 C4 44 23 00，
+//         已静态验证为 call 0x70D8F0）。DllMain 与线程 3 秒后各打一次，两次一对比
+//         就能定性：hook 到底装没装上，不必再靠 hb: 反推。
+//      ③ .inj 改成 "0x004D9427 = AutoCrate_Tick, 5"：Syringe 的解析格式串是
+//         "%p = %[^ "（%p 要 0x 前缀），旧写法裸十六进制+无空格很可能被静默跳过。
+//
+//  v0.7.0 修「ini 根本没被读」：
+//      实机日志（v0.6.3）里只有 beat/diag-tank，没有 map:/exec:/trigger: 三行
+//      配置回显，且「候选」只列了一个 0x15C —— 说明 EnsureInit 从未执行。
+//      原因：EnsureInit 只挂在 hook 回调里，.inj 没生效时 hook 一次都不调用。
+//      影响：ini 里的 tank.addr / radius / crate_offs 全部被忽略，跑的是代码默认值。
+//      现在 ① EnsureInit 挪进 StepIfDue 开头（幂等，hook 与线程都调也只加载一次）；
+//           ② 新增 [trigger] require_guard：设 0 可跳过「必须先警戒」的门槛，
+//              便于在无 hook 环境下先验证巡逻/捡箱链路；
+//           ③ 线程驱动时用 ini 的 tank.addr 自己调 CheckGuard，补上警戒检测。
 //
 //  v0.6.3 修「彻底静默」：
 //      实机日志（v0.6.2）只有 load / pin 两组行，连 hb: 都没有 —— 说明 .inj 没生效、
@@ -326,6 +354,11 @@ inline bool ValidXy(Pos p) {
 // 加载器锁、dllmain 阶段都安全，也不需要在 DLL 里持有 FILE* 全局对象。
 // ============================================================
 
+// v0.7.2：前置声明 —— ThreadBodyImpl（约 1490 行）里要调 LogHookState，
+// 而它的定义在 DllMain 之前（约 1533 行）。不先声明就是
+// C3861: 'LogHookState': identifier not found（v0.7.1 的编译错误）。
+static void LogHookState(const char* when);
+
 static void RawLog(const char* text) {
     OutputDebugStringA("[AutoCrateHook] ");
     OutputDebugStringA(text);
@@ -449,6 +482,11 @@ struct Cfg {
     // 用「当前选中对象」做准入门槛：只有你自己框选的那辆才算，连 tank.addr 都不用填。
     std::uint32_t selectAddr = 0x0087F900;  // 很可能是「当前选中对象」的全局槽
     bool requireSelected = true;            // 1 = 触发单位必须等于 select_addr 里的值
+    // v0.7.0：0 = 不需要警戒，直接干活（调试用）。
+    // 实机日志证实 .inj 未生效时 hook 一次都不调用，CheckGuard 永远不跑，
+    // g_guardActive 一直是 0 —— 于是 Tick 首句就 return，什么都不做。
+    // 想在无 hook 的情况下验证巡逻/捡箱链路，把这项设 0。
+    bool requireGuard = true;
 
     // [map] 箱子槽位（v0.5.1，结构来自用户提供的 GrizzlyCrateBot 实测）
     std::uint32_t mapObj = 0x0087F7E8; // MapClass 对象本体（不是指针槽）
@@ -587,6 +625,7 @@ static bool LoadCfg(Cfg& c) {
     c.requireTank = IniFlag("trigger", "require_tank", c.requireTank);
     c.selectAddr = (std::uint32_t)IniNum("trigger", "select_addr", (long)c.selectAddr);
     c.requireSelected = IniFlag("trigger", "require_selected", c.requireSelected);
+    c.requireGuard = IniFlag("trigger", "require_guard", c.requireGuard);
 
     // v0.5.1：[map] 箱子槽位（结构来自 GrizzlyCrateBot 实测）
     c.mapObj = (std::uint32_t)IniNum("map", "map_obj", (long)c.mapObj);
@@ -969,7 +1008,8 @@ static bool ReadTankPos(Pos& out) {
 
 static void Tick() {
     // v0.5.0：只有检测到「警戒」才干活。没警戒就什么都不做 —— 这是用户要求的核心顺序。
-    if (InterlockedCompareExchange(&g_guardActive, 0, 0) == 0) return;
+    // v0.7.0：require_guard=0 时跳过这个门槛（无 hook 环境下验证巡逻/捡箱用）。
+    if (g_cfg.requireGuard && InterlockedCompareExchange(&g_guardActive, 0, 0) == 0) return;
 
     const DWORD now = GetTickCount();
     BotState& st = g_bot;
@@ -1245,6 +1285,12 @@ static bool HotkeyEdge(int vk, bool& prev) {
 }
 
 static void StepIfDue() {
+    // v0.7.0：配置加载挪到这里，不能只挂在 hook 回调里 ——
+    // 实机日志证实 .inj 未生效时 hook 从不被调用，EnsureInit 于是不执行，
+    // ini 里的 tank.addr / radius / crate_offs 全部等于没写（跑的是代码默认值）。
+    // EnsureInit 内部有 g_inited 幂等保护，hook 与线程都调也只会加载一次。
+    EnsureInit();
+
     static bool f9 = false, f10 = false;
     if (HotkeyEdge(VK_F9, f9)) {
         const LONG now = InterlockedCompareExchange(&g_paused, 0, 0);
@@ -1265,6 +1311,21 @@ static void StepIfDue() {
     // 否则会双重下达、g_bot 状态互踩。
     static volatile LONG s_stepLock = 0;
     if (InterlockedCompareExchange(&s_stepLock, 1, 0) != 0) return;
+
+    // v0.7.0：线程驱动（没有 hook）时，用 ini 的 tank.addr 自己检测警戒 ——
+    // 否则 require_guard=1 下永远等不到 g_guardActive，Tick 首句就一直 return。
+    // v0.7.2：tank.addr=0 时 CheckGuard 会第一行就 return（if(!self) return），
+    // 表现就是「一切正常但什么都不做」。这里直接把原因和两条出路打出来，免得瞎猜。
+    if (g_cfg.requireGuard && InterlockedCompareExchange(&g_lastDriver, 0, 0) == 1) {
+        if (!g_cfg.tankAddr) {
+            static volatile LONG s_noTank = 0;
+            BeatOnce(&s_noTank,
+                     "guard: 线程驱动但 [tank] addr=0 —— 无法做警戒检测，Tick 会一直空转。"
+                     "二选一：① 把坦克地址填进 [tank] addr；② 把 [trigger] require_guard 设 0 直接跑");
+        } else {
+            CheckGuard(g_cfg.tankAddr);
+        }
+    }
 
     g_lastStep = now;
     Tick();
@@ -1453,6 +1514,12 @@ static void ThreadBodyImpl() {
 
     RawLog("thread: 工作线程已启动（出现这行就说明不靠 hook 也在跑）");
 
+    // v0.7.1：3 秒后再看一次 hook 现场。两次一对比就能定性：
+    //   attach 时已改写 → Syringe 先装 hook 再跑（正常）
+    //   attach 原始、3 秒后改写 → 装上了，但没进过我们的回调（.inj 名字/导出名问题）
+    //   两次都原始 → Syringe 根本没应用这条 .inj
+    LogHookState("thread+3s");
+
     for (;;) {
         if (InterlockedCompareExchange(&g_stop, 0, 0) != 0) break;
         InterlockedExchange(&g_lastDriver, 1);   // v0.6.3：标记本次由线程驱动
@@ -1482,6 +1549,25 @@ static unsigned __stdcall WorkerThread(void*) {
 }
 #endif
 
+// v0.7.1：直接读 0x4D9427 的原始字节，自证 hook 到底装上没有。
+// 原版是 E8 C4 44 23 00（call 0x70D8F0，已用静态分析验证）。Syringe 装上后
+// 会把它改成 jmp/call 到 trampoline，首字节或目标必然变化。
+// 有了这一行，不必再靠 hb: 有没有出现来反推。
+static void LogHookState(const char* when) {
+    unsigned char b[5] = {0};
+    SIZE_T got = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)0x004D9427, b, 5, &got) && got == 5) {
+        char buf[240];
+        std::snprintf(buf, sizeof(buf),
+                      "hookstate(%s): 0x4D9427 = %02X %02X %02X %02X %02X"
+                      "（原版 E8 C4 44 23 00；不同即已被改写=hook 装上了）",
+                      when, b[0], b[1], b[2], b[3], b[4]);
+        RawLog(buf);
+    } else {
+        RawLog("hookstate: 读 0x4D9427 失败（地址不可读，可能是别的 exe）");
+    }
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hinst = hinst;
@@ -1506,7 +1592,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.6.3 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.7.2 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -1542,6 +1628,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             }
         }
 
+        // v0.7.1：进 DllMain 时就打一次 hook 现场。若此刻已是 E9/其他 → Syringe
+        // 在加载我们之前就已改写（hook 正常）；若仍是 E8 C4 44 23 00 → 还没装。
+        LogHookState("attach");
+
 #if AUTOCRATE_USE_THREAD
         // v0.3.18：改用 _beginthreadex，不用 CreateThread。
         // CreateThread 不初始化 CRT 的每线程数据（/MT 静态 CRT 下尤其危险），
@@ -1554,21 +1644,32 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         // DLL_PROCESS_ATTACH 各建了一个线程，PIN 之后两个都活着，于是巡逻指令
         // 被重复下达、下达/巡逻计数各算两遍。
         // InterlockedExchange 抢一个一次性标志：只有第一个 ATTACH 能建线程。
-        if (InterlockedExchange(&g_worker_started, 1) != 0) {
-            RawLog("load: 已有工作线程在跑，跳过重复创建（v0.3.19 单实例保护）");
-        } else {
-            unsigned threadId = 0;
-            uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
-            if (th) {
-                g_thread = (HANDLE)th;
-                char buf[256];
-                std::snprintf(buf, sizeof(buf),
-                              "load: 工作线程已创建（_beginthreadex, tid=%u），3 秒后开始工作（不依赖 hook）",
-                              threadId);
-                RawLog(buf);
-                RawLog("load: 线程第一句会写 thread-boot:；若始终没有这一行，说明线程没能执行");
+        // v0.7.1：改用「命名互斥体」做单实例保护。
+        // v0.3.19 那个 InterlockedExchange 标志只在本模块实例内有效；实机日志证明
+        // Syringe 会加载出两个独立的模块映像（各自 BSS 独立），两次 ATTACH 都看到
+        // g_worker_started==0，于是各建一个线程，日志整份翻倍。
+        // 命名互斥体是内核对象，跨模块实例共享，才能真正拦住第二个。
+        {
+            static HANDLE s_onceMutex = nullptr;
+            s_onceMutex = CreateMutexA(nullptr, FALSE, "Local\\AutoCrateHook_Worker_v1");
+            const DWORD onceErr = GetLastError();
+            if (!s_onceMutex || onceErr == ERROR_ALREADY_EXISTS) {
+                if (s_onceMutex) { CloseHandle(s_onceMutex); s_onceMutex = nullptr; }
+                RawLog("load: 已有工作线程在跑（命名互斥体），跳过重复创建");
             } else {
-                RawLog("load: _beginthreadex 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
+                unsigned threadId = 0;
+                uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
+                if (th) {
+                    g_thread = (HANDLE)th;
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf),
+                                  "load: 工作线程已创建（_beginthreadex, tid=%u），3 秒后开始工作（不依赖 hook）",
+                                  threadId);
+                    RawLog(buf);
+                    RawLog("load: 线程第一句会写 thread-boot:；若始终没有这一行，说明线程没能执行");
+                } else {
+                    RawLog("load: _beginthreadex 失败 —— 只能靠 hook 驱动，请查 .inj 是否生效");
+                }
             }
         }
 #else
