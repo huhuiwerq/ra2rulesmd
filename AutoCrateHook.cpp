@@ -1,11 +1,16 @@
-// AutoCrateHook.cpp  v0.6.1  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.6.2  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.6.1
+//  ★ 版本标记：v0.6.2
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.6.1” 开头
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.6.2” 开头
 //       · 全文没有 dest_off / mission_off 写字段（下发只走 MoveTo 虚函数）
 //       · 全文没有任何鼠标/键盘注入调用
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.6.2 修编译错误（用户 GitHub Actions 实测）：
+//      C2065: 'g_cfg': undeclared identifier，报在 ActiveTankAddr 那一行。
+//      原因：ActiveTankAddr() 定义在文件前部，而 g_cfg 定义在 Cfg 结构之后。
+//      现在前部只留函数声明，实现挪到 static Cfg g_cfg; 下面。
 //
 //  v0.6.1 两处修复（自锁 + dump 刷屏）：
 //      ① CheckGuard 的「解除」条件加入「自己下发的移动」排除：MoveTo 会把 mission
@@ -276,11 +281,9 @@ static volatile LONG g_worker_started = 0;  // v0.3.19：单实例保护，只�
 static volatile LONG g_guardActive = 0;    // 1 = 已检测到警戒，允许捡箱
 static volatile LONG g_guardUnit = 0;      // 触发警戒的单位对象地址（32 位进程，LONG 装得下）
 
-// 当前要操作的坦克地址：优先用 hook 给的警戒单位，其次才用 ini 里手填的
-static std::uint32_t ActiveTankAddr() {
-    const std::uint32_t g = (std::uint32_t)InterlockedCompareExchange(&g_guardUnit, 0, 0);
-    return g ? g : g_cfg.tankAddr;
-}
+// 当前要操作的坦克地址：优先用 hook 给的警戒单位，其次才用 ini 里手填的。
+// v0.6.2：这里只留声明 —— 实现要读 g_cfg，而 g_cfg 定义在后面（Cfg 结构之后）。
+static std::uint32_t ActiveTankAddr();
 
 // v0.6.0：地图宽高改为可配（原来写死 128，地图比 128 宽时会串格）。
 // 只要 g_mapW >= 实际地图宽度，cell = y*g_mapW + x 就是唯一编码；宁大不宁小。
@@ -617,6 +620,13 @@ static bool LoadCfg(Cfg& c) {
 }
 
 static Cfg g_cfg;
+
+// v0.6.2：ActiveTankAddr 的实现挪到 g_cfg 之后 —— 它要读 g_cfg.tankAddr，
+// 原来定义在 g_cfg 之前，MSVC 报 C2065: 'g_cfg': undeclared identifier。
+static std::uint32_t ActiveTankAddr() {
+    const std::uint32_t g = (std::uint32_t)InterlockedCompareExchange(&g_guardUnit, 0, 0);
+    return g ? g : g_cfg.tankAddr;
+}
 
 // ============================================================
 // 箱子表（指针槽 → 链表）
@@ -1477,7 +1487,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         std::snprintf(g_logPath, MAX_PATH, "%sAutoCrateHook.log", exe);
         std::snprintf(g_iniPath, MAX_PATH, "%sAutoCrateHook.ini", exe);
 
-        RawLog("load: AutoCrateHook v0.6.1 已进入 gamemd.exe 进程（DllMain 已执行）");
+        RawLog("load: AutoCrateHook v0.6.2 已进入 gamemd.exe 进程（DllMain 已执行）");
         {
             char buf[MAX_PATH + 32];
             std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
