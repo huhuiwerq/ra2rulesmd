@@ -1,11 +1,18 @@
-// AutoCrateHook.cpp  v0.9.3  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.4  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.3
+//  ★ 版本标记：v0.9.4
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.3” 开头
-//       · 日志里出现 `selfhook: 已安装` 与 `hookstat #N: ... 被调用 X 次`
-//       · hookstat 的被调用次数若一直是 0，说明 hook 点选错了（见下）
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.4” 开头
+//       · 日志里出现 `hookstat #N: 目标=... E9 仍在（没被覆盖），被调用 X 次`
+//       · 被调用次数若一直是 0，说明 hook 点不在「框选/警戒」这条路上
 //     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//
+//  v0.9.4 修编译错误 C2065: 'g_hookTarget': undeclared identifier
+//      v0.9.3 的心跳在 1722 行读 g_hookTarget，而它定义在 1819 行 —— 又是前向引用。
+//      （同类问题已是第四次：C2065 g_cfg / C3861 LogHookState / g_hookAdapted / 本次）
+//      现在 g_hookTarget 前移到 433 行（g_hookAdapted 旁），并做了一次全文件核查：
+//      33 个文件级全局变量，定义行 vs 首次使用行全部合规。
+//      ⚠ 今后新增全局变量，必须同时核对「定义行 < 首次使用行」，不能只看函数。
 //
 //  v0.9.3 回答「装上了为什么没反应」：
 //      v0.9.2 实机已成功写入 —— `selfhook: 0x0244FAE0 现场 = E8 C4 44 23 00`
@@ -427,6 +434,10 @@ static const int kLepton = 256;      // 每格 256 lepton
 // hook 落点：ini 里可改，默认对应 AutoCrateHook.dll.inj 那一行
 static std::uint32_t g_resumeAddr = 0x004D942C;  // 回调结束后跳回的地址
 static std::uint32_t g_vanillaCall = 0x0070D8F0; // 被覆盖掉的 call，回调里原样补调
+// v0.9.4：g_hookTarget 提前到这里 —— StepIfDue 的心跳（hookstat 行）在 1722 就要读它，
+// 而它原来定义在 1819，MSVC 直接报 C2065: 'g_hookTarget': undeclared identifier。
+// 加壳版搜出真实地址后，AdaptToRelocatedExe 会把它改成搜索命中的那个地址。
+static std::uint32_t g_hookTarget = 0x004D9427;
 // v0.9.2：1 = 地址已按真实基址平移（加壳版）。放在这里是因为 EnsureInit 也要读它，
 // 而 EnsureInit 在本文件靠前的位置 —— 定义必须早于任何使用，否则又是 C2065。
 static volatile LONG g_hookAdapted = 0;
@@ -1849,8 +1860,8 @@ EXPORT_FUNC(AutoCrate_Tick) {
     return (DWORD)g_resumeAddr;
 }
 
-// v0.9.1 起：这几个全局与 BytesEq 提前定义 —— AdaptToRelocatedExe 要用，必须早于 v0.9.0 块
-static std::uint32_t g_hookTarget = 0x004D9427;    // 被我们覆盖的 call 指令起始地址
+// v0.9.4 起：g_hookTarget 已进一步前移到 g_hookAdapted 旁（StepIfDue 的心跳要读它，
+// 而 StepIfDue 在本文件靠前位置）。这里只剩后面才会用到的几个。
 static std::uint32_t g_retEax = 0;                  // 原函数返回值（跨寄存器带回）
 static void(__cdecl* g_pfnThunk)(unsigned) = nullptr;
 static volatile LONG g_selfHookInstalled = 0;
@@ -2290,7 +2301,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.3 已进入 gamemd.exe 进程（自己装 hook；每 10 秒报 hook 存活与调用次数）");
+    RawLog("load: AutoCrateHook v0.9.4 已进入 gamemd.exe 进程（自己装 hook；每 10 秒报 hook 存活与调用次数）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
