@@ -1,28 +1,26 @@
-// AutoCrateHook.cpp  v0.9.11  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.13  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.11（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.11” 开头，
-//     且日志首行 load: 含「只读诊断模式」字样。
+//  ★ 版本标记：v0.9.13（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.13” 开头，
+//     且日志文件开头有 UTF-8 BOM（记事本打开中文不再乱码）。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.11 先做「崩溃归属」判定，暂不装 hook（.inj 那行已注释）
-//      v0.9.10 实机日志（16:27~16:28）铁证：
-//        · `selfhook: [selfhook] enable=0，不安装` —— 自装 hook 一个字节都没写
-//        · `Syringe 回调 0 次`（8 拍全 0），全程无 hb: 行
-//        · 日志在 16:28:16 中断，而崩溃时进载具
-//      → 我们的回调一次都没被调用，插件逻辑完全不参与，游戏仍然崩。
-//      结论：崩溃源不在插件逻辑，只剩两种可能：Syringe 写 jmp 破坏了代码，或游戏/Ares 本身。
-//      因此 .inj 里 `4D9427=AutoCrate_Tick,5` 已注释掉，本版只跑只读诊断（线程照常，
-//      读箱子/读页状态/报 hookstat），用于把这两种可能切开。
+//  v0.9.13 修日志中文乱码
+//      现象：日志里中文全乱。原因有两条：
+//        ① 日志内容一直是 UTF-8（源码 /utf-8 + WriteFile 写原始字节），但文件**没有 BOM**，
+//          记事本一类编辑器默认按 ANSI(GBK) 解码 → 中文全乱。
+//        ② `sect:` 行直接打印 PE 节名原始字节，该 exe 是加密壳、节名本身是垃圾字节，
+//          混入非法 UTF-8 序列后，编辑器会判定「整个文件不是 UTF-8」→ 全部回退 ANSI。
+//      修法：新建日志文件时先写 UTF-8 BOM；节名只保留可打印 ASCII，其余替换为 '.'。
+//      注：已有的旧日志不会自动补 BOM，要正确查看请用 VSCode / Notepad++ 并选 UTF-8。
 //
-//  v0.9.10 把 hook 回调压到极限
-//      回调只剩 6 处原子操作 + 一次补调 + 一次返回：不分配内存、不写文件、不用 __try。
-//      hb 由线程代报，单位由 g_hookUnit 采样后在线程里 NoteUnitSeen。
+//  v0.9.12 全内存搜索箱子表候选（不依赖任何固定偏移）
+//      宝箱格是 u32（低16=x、高16=y）。先扫出所有「解像合法格」的 DWORD，
+//      再按 stride(0x14 / 0x10) 聚类反推阵列 base（位置-8-k*stride 投票），
+//      日志直接给出该填的 map_obj（= base-0x15C）。ini：`[map] autoscan = 1`。
 //
-//  v0.9.9 修「配置没先加载，selfhook.enable=0 被忽略」
-//      ThreadPrologue 直接跑 AdaptToRelocatedExe / InstallSelfHook，而 LoadCfg 在 EnsureInit、
-//      EnsureInit 又要等 StepIfDue 才首次调用 → 读到 Cfg 默认值（selfHookEnable=true）。
-//      现在 ThreadPrologue 在 LogSelfExports 之前先调 EnsureInit()。
+//  v0.9.11 判定崩溃归属：`.inj` 的 hook 行保持注释（只读诊断模式）
+//      v0.9.10 证明回调 0 次仍崩；v0.9.11 注释后不再崩 → 崩溃源是 Syringe 写 jmp。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -186,6 +184,19 @@ static void RawLog(const char* text) {
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
+
+    // v0.9.13：文件刚创建（长度 0）时先写 UTF-8 BOM。
+    // 日志内容一直是 UTF-8（源码 /utf-8 + WriteFile 原样字节），但缺 BOM 时
+    // 记事本会按 ANSI(GBK) 解码 → 中文全乱。加上 BOM 后任何编辑器都能正确识别。
+    {
+        LARGE_INTEGER fsz;
+        fsz.QuadPart = 0;
+        if (GetFileSizeEx(h, &fsz) && fsz.QuadPart == 0) {
+            DWORD w0 = 0;
+            const unsigned char bom[3] = {0xEF, 0xBB, 0xBF};
+            WriteFile(h, bom, 3, &w0, nullptr);
+        }
+    }
 
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -516,6 +527,8 @@ struct Cfg {
     std::uint32_t selfHookTarget = 0x004D9427;  // 被覆盖的 5 字节 call 起始
     // v0.9.1：现场不是原版时，是否全内存搜索原版 call（应对加壳/重定位），默认开
     bool selfHookScanReloc = true;
+    // v0.9.12：进对局后若箱子仍为 0，做一次全内存搜索并打印「箱子表候选」
+    bool autoScan = true;
 
     // [hook]
     std::uint32_t resumeAddr = 0x004D942C;
@@ -654,6 +667,7 @@ static bool LoadCfg(Cfg& c) {
     c.selfHookEnable = IniFlag("selfhook", "enable", c.selfHookEnable);
     c.selfHookTarget = (std::uint32_t)IniNum("selfhook", "target", (long)c.selfHookTarget);
     c.selfHookScanReloc = IniFlag("selfhook", "scan_reloc", c.selfHookScanReloc);
+    c.autoScan = IniFlag("map", "autoscan", c.autoScan);
     c.mapW = (int)IniNum("map", "map_w", c.mapW);
     c.mapH = (int)IniNum("map", "map_h", c.mapH);
     if (c.mapW < 16) c.mapW = 16;
@@ -825,6 +839,108 @@ static bool ScanMapAtV(std::uint32_t base, int off, int stride, int cellOff,
 // 旧签名保留：用 ini 里的全局 stride / cell_off
 static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapPick& pick) {
     return ScanMapAtV(base, off, g_cfg.crateStride, g_cfg.crateCellOff, out, pick);
+}
+
+// ============================================================
+// v0.9.12：全内存搜索「箱子表候选」——不依赖任何固定偏移
+//
+// 依据：宝箱格的编码是 u32（低 16 位 = x，高 16 位 = y）。
+// 步骤：① 线性扫出所有「解出来像合法格」的 u32（x,y 都在 1..mapW/H-1）；
+//       ② 按位置聚类：真实槽阵列里的这些 u32 会以 stride(0x14 或 0x10) 等距排列，
+//          于是「位置 - 0x08 - k*stride」会大量指向同一个 base；
+//       ③ 取支持数最高的几个 base，读 32 个槽把示例坐标打出来，供人工对照游戏里的箱子。
+// 扫描函数只用 POD（可包 __try），聚类函数用 vector —— 避免 C2712。
+// ============================================================
+static std::uint32_t g_hitPos[4096];
+static int g_hitN = 0;
+
+static void ScanRegionsForHits() {
+    g_hitN = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    std::uintptr_t addr = 0x00010000;
+    while (addr < 0x7FFF0000 && g_hitN < 4096) {
+        if (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        const std::uintptr_t rb = (std::uintptr_t)mbi.BaseAddress;
+        const std::uintptr_t rs = (std::uintptr_t)mbi.RegionSize;
+        if (!rs) break;
+        const DWORD pr = mbi.Protect;
+        const bool readable = (mbi.State == MEM_COMMIT) &&
+            (pr & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+        if (readable && rs <= 0x4000000) {
+            const std::uint32_t* q = (const std::uint32_t*)rb;
+            const std::uintptr_t n = rs / 4;
+            __try {
+                for (std::uintptr_t i = 0; i < n && g_hitN < 4096; ++i) {
+                    const std::uint32_t v = q[i];
+                    const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
+                    if (x > 0 && x < g_mapW && y > 0 && y < g_mapH)
+                        g_hitPos[g_hitN++] = (std::uint32_t)(rb + i * 4);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                // 该块读保护有问题，跳过
+            }
+        }
+        const std::uintptr_t nx = rb + rs;
+        if (nx <= addr) break;
+        addr = nx;
+    }
+}
+
+static void LogCrateCandidates() {
+    ScanRegionsForHits();
+    char buf[420];
+    std::snprintf(buf, sizeof(buf), "scan: 扫到 %d 个「像格坐标」的 DWORD，开始按 stride 聚类", g_hitN);
+    RawLog(buf);
+    if (g_hitN < 2) { RawLog("scan: 命中太少，无法聚类（地图上可能确实没有宝箱）"); return; }
+
+    const int strides[2] = {0x14, 0x10};
+    for (int si = 0; si < 2; ++si) {
+        const int st = strides[si];
+        std::map<std::uint32_t, int> vote;
+        for (int i = 0; i < g_hitN; ++i) {
+            for (int k = 0; k < 256; ++k) {
+                const std::uint32_t base = g_hitPos[i] - 8u - (std::uint32_t)(k * st);
+                if (base < 0x10000) continue;
+                ++vote[base];
+            }
+        }
+        // 取支持数最高的 4 个
+        for (int pick = 0; pick < 4; ++pick) {
+            std::uint32_t bestBase = 0;
+            int bestVote = 0;
+            for (std::map<std::uint32_t, int>::iterator it = vote.begin(); it != vote.end(); ++it) {
+                if (it->second > bestVote) { bestVote = it->second; bestBase = it->first; }
+            }
+            if (bestVote < 2 || !bestBase) break;
+            vote.erase(bestBase);
+
+            // 读 32 个槽，收集示例坐标
+            int shown = 0;
+            char ex[220];
+            ex[0] = '\0';
+            int eo = 0;
+            for (int k = 0; k < 256 && shown < 4; ++k) {
+                std::uint32_t v = 0;
+                SIZE_T g = 0;
+                const std::uint32_t pa = bestBase + (std::uint32_t)(k * st) + 8u;
+                if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)pa, &v, 4, &g) || g != 4) break;
+                const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
+                if (v == 0 || v == 0xFFFFFFFFu) continue;
+                if (x > 0 && x < g_mapW && y > 0 && y < g_mapH && eo < (int)sizeof(ex) - 24) {
+                    eo += std::snprintf(ex + eo, sizeof(ex) - (size_t)eo, "(%d,%d) ", x, y);
+                    ++shown;
+                }
+            }
+            std::snprintf(buf, sizeof(buf),
+                          "scan: 候选 stride=0x%X base=0x%08X 支持=%d 例=%s→ 若与游戏里箱子位置一致，"
+                          "把 [map] map_obj 填 0x%08X（= base-0x15C）",
+                          st, (unsigned)bestBase, bestVote, ex,
+                          (unsigned)(bestBase - 0x15Cu));
+            RawLog(buf);
+        }
+    }
+    RawLog("scan: 完成。对照游戏里宝箱的实际格子挑一个 base；地图上最好先放 1~2 个箱子再扫。");
 }
 
 static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
@@ -1549,6 +1665,15 @@ static void StepIfDue() {
                 (unsigned)ta, st, (long)hits, (long)shits);
         }
 
+        // v0.9.12：进对局后（map_obj 读得到）且箱子仍为 0，做一次全内存搜索
+        if (g_cfg.autoScan && beatCrates.empty() && beatNo >= 2) {
+            static bool s_scanned = false;
+            if (!s_scanned) {
+                s_scanned = true;
+                LogCrateCandidates();
+            }
+        }
+
         // v0.9.7：每拍实时探 map_obj 与「首槽 cell」。
         // 之前只在 EnsureInit 那一刻看过页状态；而 diag-slot 用 SafeRead32（直接解引用）报 ~~、
         // addr(...) 用 ReadProcessMemory 却读得到 —— 这里统一用 ReadProcessMemory 对照。
@@ -1992,7 +2117,13 @@ static void LogSectionProbe() {
         const unsigned char* secoff = opt + optsz;
         for (int i = 0; i < n; ++i) {
             const unsigned char* o = secoff + i * 40;
-            for (int k = 0; k < 8; ++k) secs[i].nm[k] = o[k] ? (char)o[k] : ' ';
+            // v0.9.13：节名可能含非 ASCII 原始字节（该 exe 是加密壳，节名是乱码），
+            // 原样写进日志会混入非法 UTF-8 序列，让编辑器把整个文件当 ANSI → 中文全乱。
+            // 这里只保留可打印 ASCII，其余替换为 '.'。
+            for (int k = 0; k < 8; ++k) {
+                const unsigned char cc = o[k];
+                secs[i].nm[k] = (cc >= 0x20 && cc < 0x7F) ? (char)cc : '.';
+            }
             secs[i].nm[8] = '\0';
             secs[i].vs = *(const std::uint32_t*)(o + 8);
             secs[i].va = *(const std::uint32_t*)(o + 12);
@@ -2126,7 +2257,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.11 已进入 gamemd.exe 进程（只读诊断模式：.inj 的 hook 行已注释，用于判定崩溃归属）");
+    RawLog("load: AutoCrateHook v0.9.13 已进入 gamemd.exe 进程（日志写 UTF-8 BOM；只读诊断 + 搜箱子表）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
