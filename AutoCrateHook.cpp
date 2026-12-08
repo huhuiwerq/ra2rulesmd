@@ -1,29 +1,30 @@
-// AutoCrateHook.cpp  v0.9.9  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.10  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.9（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.9” 开头，且日志里
-//     `init:` 出现在 `exports:` 之前（配置先于 hook 决策加载）。
+//  ★ 版本标记：v0.9.10（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.10” 开头，且日志里
+//     `hb:` 会带「由线程代报」字样（说明回调自己不再写日志）。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
+//  v0.9.10 把 hook 回调压到极限（崩溃第三次返工）
+//      v0.9.6 日志显示：`hb:` 是崩溃前最后一行，即崩在回调进入之后。回调里当时还有
+//      EnsureInit / CheckGuard / StepIfDue（v0.9.8 已移除）、BeatOnce 打日志、
+//      NoteUnitSeen（std::map 分配）。现在这三样也全部移走：
+//        · 不打日志（RawLog 留给线程）
+//        · 不分配内存（不再调 NoteUnitSeen）
+//        · 不用 __try（SEH 与 C++ EH 混用本身有风险）
+//      回调只剩：InterlockedIncrement / InterlockedExchange + 一次补调 + 一次返回。
+//      线程侧：`hb:` 由 g_syringeHits 从 0 变正时代报；单位由 g_hookUnit 采样后
+//      在 StepIfDue 里调 NoteUnitSeen（线程里做，安全）。
+//
 //  v0.9.9 修「配置没先加载，selfhook.enable=0 被忽略」
-//      ThreadPrologue 原来直接跑 AdaptToRelocatedExe / InstallSelfHook，而 LoadCfg 在
-//      EnsureInit 里、EnsureInit 又要等 StepIfDue（线程循环）才第一次调用。
-//      于是这两步读到的是 Cfg 默认值：selfHookEnable=true、selfHookScanReloc=true。
-//      ini 里写了 [selfhook] enable=0 也没用 —— 自装 hook 照样安装，与 Syringe 的 .inj
-//      抢同一个真实地址（0x0244FAE0），我们的 E9 被覆盖，崩溃重现。
-//      现在 ThreadPrologue 在 LogSelfExports 之前先调 EnsureInit()，配置先到位再决策。
-//      EnsureInit 幂等（g_inited），StepIfDue 里再调不会重复加载。
+//      ThreadPrologue 直接跑 AdaptToRelocatedExe / InstallSelfHook，而 LoadCfg 在 EnsureInit、
+//      EnsureInit 又要等 StepIfDue 才首次调用 → 读到 Cfg 默认值（selfHookEnable=true），
+//      ini 的 enable=0 无效，自装 hook 照装并与 Syringe 抢 0x0244FAE0。
+//      现在 ThreadPrologue 在 LogSelfExports 之前先调 EnsureInit()。
 //
-//  v0.9.8 崩溃的真正修法：把 hook 回调全部搬走
-//      AutoCrate_Tick 原来在引擎 Mission_Enter 内部执行 EnsureInit / CheckGuard / StepIfDue
-//      —— 读内存、扫 256 个槽、写日志，全插在引擎改自身状态的过程中。
-//      现在回调只剩：补调 kVanillaSyringe、把单位地址交给 g_hookUnit。
-//      逻辑全交给工作线程（ActiveTankAddr 回退链 g_guardUnit → g_hookUnit → tank.addr），
-//      整个回调包在 __try/__except 里，内部异常一律吞掉并返回原地址，不把游戏带走。
-//
-//  v0.9.7 结论：Syringe 的 .inj 一直有效，自装 hook 多余且有害
-//      两条 hook 抢同一真实地址时我们的 E9 会被覆盖（hookstat 报「首字节已被改写」）。
-//      故 [selfhook] enable 默认 0，搜索只作诊断；新增 mapstat 每拍读 map_obj 与首槽 cell。
+//  v0.9.8 崩溃的真正修法：把 hook 回调里的重逻辑全部搬走
+//      AutoCrate_Tick 原来在引擎 Mission_Enter 内部执行读内存、扫 256 槽、写日志。
+//      逻辑改由工作线程做（ActiveTankAddr 回退链 g_guardUnit → g_hookUnit → tank.addr）。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -133,6 +134,7 @@ static volatile LONG g_guardUnit = 0;      // 触发警戒的单位对象地址�
 // v0.9.8：回调只写这两个，逻辑交给线程
 static volatile LONG g_hookUnit = 0;        // hook 最近见过的单位地址
 static volatile LONG g_syringeHits = 0;     // AutoCrate_Tick 被调用次数
+static volatile LONG g_hookSeen = 0;        // v0.9.10：回调交出单位的次数（线程侧采样用）
 
 // 当前要操作的坦克地址：优先用 hook 给的警戒单位，其次才用 ini 里手填的。
 // v0.6.2：这里只留声明 —— 实现要读 g_cfg，而 g_cfg 定义在后面（Cfg 结构之后）。
@@ -1450,6 +1452,17 @@ static void StepIfDue() {
     // EnsureInit 内部有 g_inited 幂等保护，hook 与线程都调也只会加载一次。
     EnsureInit();
 
+    // v0.9.10：回调不再打日志，这里代报「首次被调用」，并采样它交出的单位。
+    // 放在线程里做，回调就彻底不碰文件与容器。
+    {
+        static LONG s_hbReported = 0;
+        const LONG shits = InterlockedCompareExchange(&g_syringeHits, 0, 0);
+        if (shits > 0 && InterlockedExchange(&s_hbReported, 1) == 0)
+            RawLog("hb: AutoCrate_Tick 首次被调用（由线程代报；回调本身不写日志、不分配）");
+        const std::uint32_t hu = (std::uint32_t)InterlockedCompareExchange(&g_hookUnit, 0, 0);
+        if (hu) NoteUnitSeen(hu);
+    }
+
     static bool f9 = false, f10 = false;
     if (HotkeyEdge(VK_F9, f9)) {
         const LONG now = InterlockedCompareExchange(&g_paused, 0, 0);
@@ -1644,43 +1657,34 @@ static const std::uint32_t kResumeSyringe = 0x004D942C;
 static const std::uint32_t kVanillaSyringe = 0x0070D8F0;
 
 EXPORT_FUNC(AutoCrate_Tick) {
-    // v0.9.8：回调只做两件事 —— 补调原函数、记下单位地址。
-    // 之前把 EnsureInit / CheckGuard / StepIfDue 全放在这里，等于在引擎的 Mission_Enter
-    // 内部执行读内存、扫 256 个槽、写日志；任何一处扰动引擎状态都可能崩。
-    // 现在逻辑全部交给工作线程，回调保持最轻，并用 __try 兜住（函数内无 C++ 局部对象）。
-    __try {
-        const std::uintptr_t self = (std::uintptr_t)R->ESI();
-        InterlockedIncrement(&g_syringeHits);
+    // v0.9.10：回调压到极限 —— 只有原子操作、一次补调、一次返回。
+    // 不分配内存（不用 std::map/std::string）、不写文件（不打日志）、不用 __try
+    //（SEH 与 C++ EH 混用本身就有风险）。日志与单位记录全部交给工作线程。
+    // 这样即使引擎在 Mission_Enter 内部状态很脆，我们也只是「过一下手」。
+    const std::uintptr_t self = (std::uintptr_t)R->ESI();
+    InterlockedIncrement(&g_syringeHits);
 
-        if (InterlockedExchange(&g_inHook, 1) != 0) {
-            // 嵌套调用：只补调，不做别的
-            bool rn = false;
-            if (self)
-                rn = ((UpdateEnterFn)(std::uintptr_t)kVanillaSyringe)((void*)self);
-            R->EAX((std::uint32_t)rn);
-            return (DWORD)kResumeSyringe;
-        }
-
-        BeatOnce(&g_kick, "hb: AutoCrate_Tick 首次被调用（0x004D9427）");
-
-        bool ret = false;
+    if (InterlockedExchange(&g_inHook, 1) != 0) {
+        bool rn = false;
         if (self)
-            ret = ((UpdateEnterFn)(std::uintptr_t)kVanillaSyringe)((void*)self);
-        R->EAX((std::uint32_t)ret);
-
-        if (self) {
-            InterlockedExchange(&g_hookUnit, (LONG)self);
-            NoteUnitSeen((std::uint32_t)self);
-            InterlockedExchange(&g_lastDriver, 0);   // 标记本次由 hook 驱动
-        }
-
-        InterlockedExchange(&g_inHook, 0);
-        return (DWORD)kResumeSyringe;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        InterlockedExchange(&g_inHook, 0);
-        R->EAX(0);
+            rn = ((UpdateEnterFn)(std::uintptr_t)kVanillaSyringe)((void*)self);
+        R->EAX((std::uint32_t)rn);
         return (DWORD)kResumeSyringe;
     }
+
+    if (self) {
+        InterlockedExchange(&g_hookUnit, (LONG)self);
+        InterlockedIncrement(&g_hookSeen);
+    }
+
+    bool ret = false;
+    if (self)
+        ret = ((UpdateEnterFn)(std::uintptr_t)kVanillaSyringe)((void*)self);
+    R->EAX((std::uint32_t)ret);
+
+    InterlockedExchange(&g_lastDriver, 0);
+    InterlockedExchange(&g_inHook, 0);
+    return (DWORD)kResumeSyringe;
 }
 
 // v0.9.4 起：g_hookTarget 已进一步前移到 g_hookAdapted 旁（StepIfDue 的心跳要读它，
@@ -2124,7 +2128,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.9 已进入 gamemd.exe 进程（配置先行，回调只补调+记单位）");
+    RawLog("load: AutoCrateHook v0.9.10 已进入 gamemd.exe 进程（配置先行；回调零分配零IO，hb 由线程代报）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
