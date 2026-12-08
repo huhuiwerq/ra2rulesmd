@@ -1,30 +1,38 @@
-// AutoCrateHook.cpp  v0.9.13  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.17  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.13（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.13” 开头，
-//     且日志文件开头有 UTF-8 BOM（记事本打开中文不再乱码）。
+//  ★ 版本标记：v0.9.17（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.17” 开头，
+//     且日志新增 `hookstate(...): 0x........（实际 hook 点，不再是写死的 4D9427）`。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.13 修日志中文乱码
-//      现象：日志里中文全乱。原因有两条：
-//        ① 日志内容一直是 UTF-8（源码 /utf-8 + WriteFile 写原始字节），但文件**没有 BOM**，
-//          记事本一类编辑器默认按 ANSI(GBK) 解码 → 中文全乱。
-//        ② `sect:` 行直接打印 PE 节名原始字节，该 exe 是加密壳、节名本身是垃圾字节，
-//          混入非法 UTF-8 序列后，编辑器会判定「整个文件不是 UTF-8」→ 全部回退 ANSI。
-//      修法：新建日志文件时先写 UTF-8 BOM；节名只保留可打印 ASCII，其余替换为 '.'。
-//      注：已有的旧日志不会自动补 BOM，要正确查看请用 VSCode / Notepad++ 并选 UTF-8。
+//  v0.9.17 按用户 6 条代码审查逐项修（线程安全 + 诊断）
+//     ① g_seenUnits 双线程裸访问 → 配 CRITICAL_SECTION（懒初始化 SeenLock/SeenUnlock），
+//        NoteUnitSeen（hook 线程写）与 StepIfDue 清理块（worker 线程遍历 erase）都持锁，
+//        写日志前先放锁；
+//     ② EnsureInit 先置位再加载 → 改三态（0=未开始 1=正在加载 2=完成），
+//        其他线程见 1 必须等 2（最多 3 秒），避免读到半初始化的 g_cfg；
+//     ③ worker 线程直接调 MoveTo 虚函数 → SendMove 增加守卫，g_lastDriver==1 时
+//        只记一行不发送，移动指令只在 hook 回调（主线程）下发；
+//     ④ DllMain 里调 _beginthreadex（CRT 初始化 + 加载器锁）→ 改为原生 CreateThread
+//        起 BootstrapThread，Sleep 10ms 后再 _beginthreadex 起 WorkerThread；
+//     ⑤ E9 rel32 无范围检查 → 写入前判 ±2GB，超范围记日志并恢复页保护后拒装；
+//     ⑥ LogHookState 硬编码 0x004D9427 → 改用 g_hookTarget，重定位场景下另打
+//        hook@vanilla 一行做对照。
 //
-//  v0.9.12 全内存搜索箱子表候选（不依赖任何固定偏移）
-//      宝箱格是 u32（低16=x、高16=y）。先扫出所有「解像合法格」的 DWORD，
-//      再按 stride(0x14 / 0x10) 聚类反推阵列 base（位置-8-k*stride 投票），
-//      日志直接给出该填的 map_obj（= base-0x15C）。ini：`[map] autoscan = 1`。
+//  v0.9.16 修扫描起点把整个游戏模块漏掉
+//     gamemd.exe 基址 0x00400000、格式串 0x0081CF10、push 指令 0x0048256F、
+//     箱子数据 0x0087F7E8 全部低于 v0.9.14 的起点 0x01000000 → FindByteSeq 与
+//     ScanRegionsForHits 一个字节都没扫到。两处起点统一回到 0x00400000；
+//     低址文本噪声改由「ASCII 4 字节判定 + 256 槽空槽≥200 验证」拦截。
 //
-//  v0.9.11 判定崩溃归属：`.inj` 的 hook 行保持注释（只读诊断模式）
-//      v0.9.10 证明回调 0 次仍崩；v0.9.11 注释后不再崩 → 崩溃源是 Syringe 写 jmp。
+//  v0.9.15 用格式串反查引用定位箱子结构（不再盲扫）
+//     movsx ecx,word[esi+26](Y) / movsx edx,word[esi+24](X) / push 0081CFAC 为依据：
+//     搜 "Crate at %d,%d" → 搜 push imm32 → 回溯 96 字节解析 movsx/movzx [reg+disp]，
+//     打出的 disp 即槽内偏移（线索 0x24 / 0x26）。+0x24/+0x26 是两个独立 WORD，
+//     与旧实测「+0x08 单 DWORD 装 x/y」是两套结构，说明 0x0087F7E8 本就不是箱子表。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
-
 #ifndef AUTOCRATE_USE_THREAD
 #  define AUTOCRATE_USE_THREAD 1
 #endif
@@ -109,7 +117,7 @@ static HINSTANCE g_hinst = nullptr;
 static char g_iniPath[MAX_PATH] = {0};
 static char g_logPath[MAX_PATH] = {0};
 
-static volatile LONG g_inited = 0;   // 配置是否已加载
+static volatile LONG g_inited = 0;   // v0.9.17：配置状态 —— 0=未开始 1=正在加载 2=加载完成
 static volatile LONG g_inHook = 0;   // 防重入
 static volatile LONG g_stop = 0;     // F10 之后不再干活
 static volatile LONG g_paused = 0;   // F9 暂停/继续
@@ -854,10 +862,150 @@ static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapP
 static std::uint32_t g_hitPos[4096];
 static int g_hitN = 0;
 
+// v0.9.14：一个 DWORD 的 4 个字节全在可打印 ASCII 范围内 → 大概率是文本片段。
+// 上一版把文本数据当成格坐标，日志里出现 (105,110)="in"、(97,112)="ap"、(45,97)="-a"
+// 这类伪坐标，且候选 base 全落在 0x0004xxxx 的 PE 头/资源区。
+static bool LooksLikeAsciiText(std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        const unsigned char c = (unsigned char)((v >> (8 * i)) & 0xFF);
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    return true;
+}
+
+// ============================================================
+// v0.9.15：顺着 "Crate at %d,%d" 格式串反查引用，定位真正的箱子结构。
+// 依据用户提供的反汇编片段：
+//     movsx ecx, word ptr [esi+26h]   ; Y
+//     movsx edx, word ptr [esi+24h]   ; X
+//     push  ecx / push edx / push 0081CFAC
+// 格式串在 .rdata，壳一般不动它；找到字符串 VA，再找把该 VA 立刻数压栈的
+// 「push imm32」指令（68 xx xx xx xx），命中的函数就是箱子遍历函数，
+// 它前面的 movsx/movzx word [reg+disp] 里的 disp 就是槽内真实偏移。
+// ============================================================
+static bool ByteSeqMatchAt(const unsigned char* p, const char* pat, int n) {
+    for (int i = 0; i < n; ++i) {
+        if ((char)p[i] != pat[i]) return false;
+    }
+    return true;
+}
+
+// 全内存搜一段字节序列，返回命中数（地址写进 out，最多 outMax 个）。
+// 只扫 COMMIT 且可读的区域；单区最多看 64MB，避免撞上超大映射卡住。
+static int FindByteSeq(const char* pat, int patLen, std::uint32_t* out, int outMax) {
+    if (patLen <= 0 || outMax <= 0) return 0;
+    static unsigned char buf[0x100000 + 64];
+    int found = 0;
+    // v0.9.16：起点必须是 0x00400000（gamemd.exe 映像基址）。
+    // v0.9.14 曾抬到 0x01000000，结果把 0x0081CF10 的格式串、0x0048256F 的 push
+    // 指令、0x0087F7E8 的箱子数据段全部排除在扫描范围外 —— 一个字节都扫不到。
+    std::uintptr_t addr = 0x00400000;
+    while (addr < 0x7FFF0000 && found < outMax) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) { addr += 0x1000; continue; }
+        const std::uintptr_t base = (std::uintptr_t)mbi.BaseAddress;
+        const std::uintptr_t end = base + mbi.RegionSize;
+        const DWORD pr = mbi.Protect;
+        const bool readable = (mbi.State == MEM_COMMIT) &&
+            (pr & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+        if (!readable) { addr = end > addr ? end : addr + 0x1000; continue; }
+
+        const std::uintptr_t lim = (end - base > 0x4000000u) ? base + 0x4000000u : end;
+        std::uintptr_t q = base;
+        while (q < lim && found < outMax) {
+            std::size_t want = (std::size_t)((lim - q) > 0x100000u ? 0x100000u : (lim - q));
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)q, buf, want, &got) || got < (SIZE_T)patLen) {
+                q += want ? want : 0x1000;
+                continue;
+            }
+            for (std::size_t i = 0; i + (std::size_t)patLen <= got; ++i) {
+                if (ByteSeqMatchAt(buf + i, pat, patLen)) {
+                    out[found++] = (std::uint32_t)(q + i);
+                    if (found >= outMax) break;
+                }
+            }
+            q += got;
+        }
+        addr = end > addr ? end : addr + 0x1000;
+    }
+    return found;
+}
+
+static void XrefCrateFormatString() {
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    static const char kFmt[] = "Crate at %d,%d";
+    const int kLen = (int)(sizeof(kFmt) - 1) + 1;   // 含结尾 NUL
+    std::uint32_t strHit[4] = {0, 0, 0, 0};
+    char b[300];
+
+    RawLog("str: 搜索范围 0x00400000 ~ 0x7FFF0000（含 gamemd.exe 映像与箱子数据段）");
+    const int sn = FindByteSeq(kFmt, kLen, strHit, 4);
+    if (sn == 0) {
+        RawLog("str: 没搜到 \"Crate at %d,%d\"（可能被壳加密或存在别处），退回内存结构扫描");
+        return;
+    }
+    for (int i = 0; i < sn; ++i) {
+        std::snprintf(b, sizeof(b), "str: 找到 \"Crate at %d,%d\" @ 0x%08X", (unsigned)strHit[i]);
+        RawLog(b);
+    }
+
+    int xrefN = 0;
+    for (int i = 0; i < sn && xrefN < 4; ++i) {
+        char pat[5];
+        pat[0] = (char)0x68;                        // push imm32
+        std::memcpy(pat + 1, &strHit[i], 4);
+        std::uint32_t xh[4] = {0, 0, 0, 0};
+        const int xn = FindByteSeq(pat, 5, xh, 4);
+        for (int k = 0; k < xn && xrefN < 4; ++k) {
+            ++xrefN;
+            std::snprintf(b, sizeof(b), "xref: 命中 @ 0x%08X  push 0x%08X（格式串）",
+                          (unsigned)xh[k], (unsigned)strHit[i]);
+            RawLog(b);
+
+            unsigned char code[96];
+            SIZE_T got = 0;
+            const std::uint32_t back = (xh[k] > 96u) ? (xh[k] - 96u) : 0u;
+            if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)back, code, 96, &got) && got == 96) {
+                for (int q = 0; q + 5 < 96; ++q) {
+                    if (code[q] != 0x0F) continue;
+                    if (code[q + 1] != 0xBF && code[q + 1] != 0xB7) continue;   // movsx / movzx
+                    const unsigned char modrm = code[q + 2];
+                    const int mod = (modrm >> 6), rm = (modrm & 7);
+                    if (rm == 4) continue;                                      // 带 SIB，跳过
+                    if (!(mod == 1 || mod == 2 || (mod == 0 && rm == 5))) continue;
+                    std::int32_t disp = 0;
+                    if (mod == 1) disp = (std::int8_t)code[q + 3];
+                    else std::memcpy(&disp, code + q + 3, 4);
+                    if (disp < 0 || disp > 0x400) continue;
+                    std::snprintf(b, sizeof(b),
+                                  "xref: 附近 %s word [reg+0x%X]（指令 @ 0x%08X）→ 该 disp 就是槽内偏移",
+                                  (code[q + 1] == 0xBF) ? "movsx" : "movzx",
+                                  (unsigned)disp, (unsigned)(back + (std::uint32_t)q));
+                    RawLog(b);
+                }
+            }
+        }
+    }
+    if (xrefN == 0) {
+        RawLog("xref: 字符串找到了，但没有 push 0x...... 直接引用它（可能走 lea/寄存器间接），"
+               "把上面 str: 给的地址发我，我再加搜 lea 与 4 字节立即数两种形式");
+    } else {
+        RawLog("xref: 上面 movsx/movzx 的 disp 即槽内真实偏移；把它填进 [map] crate_off、crate_cell_off 填 0 后重启");
+    }
+}
+
 static void ScanRegionsForHits() {
     g_hitN = 0;
     MEMORY_BASIC_INFORMATION mbi;
-    std::uintptr_t addr = 0x00010000;
+    // v0.9.16：起点回到 0x00400000。v0.9.14 抬到 0x01000000 会把游戏自己的
+    // .text/.rdata/.data（0x00401000 起）和 0x0087F7E8 附近的箱子数据全部漏掉。
+    // 低地址噪声（0x0004xxxx 的 PE 头文本）改由「ASCII 文本过滤 + 256 槽结构验证」解决。
+    std::uintptr_t addr = 0x00400000;
     while (addr < 0x7FFF0000 && g_hitN < 4096) {
         if (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
         const std::uintptr_t rb = (std::uintptr_t)mbi.BaseAddress;
@@ -874,7 +1022,7 @@ static void ScanRegionsForHits() {
                 for (std::uintptr_t i = 0; i < n && g_hitN < 4096; ++i) {
                     const std::uint32_t v = q[i];
                     const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
-                    if (x > 0 && x < g_mapW && y > 0 && y < g_mapH)
+                    if (x > 0 && x < g_mapW && y > 0 && y < g_mapH && !LooksLikeAsciiText(v))
                         g_hitPos[g_hitN++] = (std::uint32_t)(rb + i * 4);
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -887,12 +1035,14 @@ static void ScanRegionsForHits() {
     }
 }
 
-static void LogCrateCandidates() {
+static int LogCrateCandidates() {
+    XrefCrateFormatString();   // v0.9.15：先走字符串反查（只跑一次）
     ScanRegionsForHits();
+    int okCount = 0;
     char buf[420];
     std::snprintf(buf, sizeof(buf), "scan: 扫到 %d 个「像格坐标」的 DWORD，开始按 stride 聚类", g_hitN);
     RawLog(buf);
-    if (g_hitN < 2) { RawLog("scan: 命中太少，无法聚类（地图上可能确实没有宝箱）"); return; }
+    if (g_hitN < 2) { RawLog("scan: 命中太少，无法聚类（地图上可能确实没有宝箱）"); return okCount; }
 
     const int strides[2] = {0x14, 0x10};
     for (int si = 0; si < 2; ++si) {
@@ -915,32 +1065,43 @@ static void LogCrateCandidates() {
             if (bestVote < 2 || !bestBase) break;
             vote.erase(bestBase);
 
-            // 读 32 个槽，收集示例坐标
-            int shown = 0;
-            char ex[220];
+            // v0.9.14：读满 256 槽并做「结构验证」——真实箱子表绝大部分槽是空的。
+            int empty = 0, valid = 0, shown = 0;
+            std::map<int, int> dcnt;
+            char ex[240];
             ex[0] = '\0';
             int eo = 0;
-            for (int k = 0; k < 256 && shown < 4; ++k) {
+            for (int k = 0; k < 256; ++k) {
                 std::uint32_t v = 0;
                 SIZE_T g = 0;
                 const std::uint32_t pa = bestBase + (std::uint32_t)(k * st) + 8u;
                 if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)pa, &v, 4, &g) || g != 4) break;
+                if (v == 0 || v == 0xFFFFFFFFu) { ++empty; continue; }
                 const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
-                if (v == 0 || v == 0xFFFFFFFFu) continue;
-                if (x > 0 && x < g_mapW && y > 0 && y < g_mapH && eo < (int)sizeof(ex) - 24) {
+                if (x <= 0 || x >= g_mapW || y <= 0 || y >= g_mapH) continue;
+                if (LooksLikeAsciiText(v)) continue;
+                ++valid;
+                ++dcnt[XyCell(x, y)];
+                if (shown < 4 && eo < (int)sizeof(ex) - 24) {
                     eo += std::snprintf(ex + eo, sizeof(ex) - (size_t)eo, "(%d,%d) ", x, y);
                     ++shown;
                 }
             }
+            if (empty < 200 || valid < 1) {
+                // 结构不符：不是箱子表（绝大多数是文本区或普通数组），静默跳过
+                continue;
+            }
             std::snprintf(buf, sizeof(buf),
-                          "scan: 候选 stride=0x%X base=0x%08X 支持=%d 例=%s→ 若与游戏里箱子位置一致，"
-                          "把 [map] map_obj 填 0x%08X（= base-0x15C）",
-                          st, (unsigned)bestBase, bestVote, ex,
+                          "scan: 候选 stride=0x%X base=0x%08X 支持=%d 空%d 有效%d 去重%d 例=%s"
+                          "→ 若与游戏里箱子一致，把 [map] map_obj 填 0x%08X（= base-0x15C）",
+                          st, (unsigned)bestBase, bestVote, empty, valid, (int)dcnt.size(), ex,
                           (unsigned)(bestBase - 0x15Cu));
             RawLog(buf);
+            ++okCount;
         }
     }
-    RawLog("scan: 完成。对照游戏里宝箱的实际格子挑一个 base；地图上最好先放 1~2 个箱子再扫。");
+    RawLog("scan: 完成。结构合格的候选 %d 个。对照游戏里宝箱的实际格子挑一个 base；地图上最好先放 1~2 个箱子再扫。", okCount);
+    return okCount;
 }
 
 static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
@@ -1164,6 +1325,14 @@ using MoveToFn = bool(__thiscall*)(void*, CoordXYZ*);
 
 static bool SendMove(Pos xy) {
     if (!g_cfg.write) return false;
+    // v0.9.17：MoveTo 是引擎虚函数，只能在 hook 回调（游戏主线程）里调。
+    // 之前 worker 线程也会走到这里（StepIfDue 线程驱动），从非主线程改 UnitClass
+    // 状态机极易 IE。线程驱动时只记一行、不下发。
+    if (InterlockedCompareExchange(&g_lastDriver, 0, 0) == 1) {
+        static volatile LONG s_thrMoveKick = 0;
+        BeatOnce(&s_thrMoveKick, "move: 当前由 worker 线程驱动，不发移动指令（等主线程 hook 下发）");
+        return false;
+    }
     const std::uint32_t t = ActiveTankAddr();
     if (!t || !g_cfg.execVtOff) return false;
 
@@ -1231,9 +1400,30 @@ static BotState g_bot;
 // 不需要 [tank] addr，也不需要 MapClass/UnitClass 的静态地址。
 static std::map<std::uint32_t, DWORD> g_seenUnits;   // 单位地址 → 最后出现 tick
 
+// v0.9.17：g_seenUnits 被两个线程同时访问 ——
+//   写：NoteUnitSeen 由 hook 回调（游戏主线程）调用；
+//   读/删：StepIfDue 每拍遍历并 erase（worker 线程）。
+// std::map 不是线程安全的，一边 insert 一边 erase 会破坏红黑树结构（漏单位甚至崩）。
+// 配一把 CRITICAL_SECTION，懒初始化（谁先到谁建），持有时间只覆盖 map 操作本身。
+static CRITICAL_SECTION g_seenCs;
+static volatile LONG g_seenCsReady = 0;   // 0=未建 1=正在建 2=可用
+
+static void SeenEnsure() {
+    if (InterlockedCompareExchange(&g_seenCsReady, 1, 0) == 0) {
+        InitializeCriticalSection(&g_seenCs);
+        InterlockedExchange(&g_seenCsReady, 2);
+        return;
+    }
+    while (InterlockedCompareExchange(&g_seenCsReady, 0, 0) != 2) Sleep(0);
+}
+static void SeenLock()   { SeenEnsure(); EnterCriticalSection(&g_seenCs); }
+static void SeenUnlock() { LeaveCriticalSection(&g_seenCs); }
+
 static void NoteUnitSeen(std::uint32_t self) {
     if (!self) return;
+    SeenLock();
     g_seenUnits[self] = GetTickCount();
+    SeenUnlock();
 }
 
 static bool ReadTankPos(Pos& out) {
@@ -1480,7 +1670,18 @@ static void CheckGuard(std::uint32_t self) {
 // ============================================================
 
 static void EnsureInit() {
-    if (InterlockedCompareExchange(&g_inited, 1, 0) != 0) return;
+    // v0.9.17：三态。旧写法先把 g_inited 置 1 再 LoadCfg，另一线程看到 1 就返回，
+    // 随后直接读 g_cfg（其中的 std::vector 正在 clear/push_back）→ 读到撕裂状态。
+    // 现在 1 表示「正在加载」，其他线程必须等到 2 才能往下走。
+    const LONG st = InterlockedCompareExchange(&g_inited, 1, 0);
+    if (st == 2) return;
+    if (st == 1) {
+        for (int i = 0; i < 3000; ++i) {          // 最多等 3 秒
+            if (InterlockedCompareExchange(&g_inited, 0, 0) == 2) return;
+            Sleep(1);
+        }
+        return;                                    // 超时也不动，避免读到半初始化配置
+    }
 
     char exe[MAX_PATH] = {0};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -1549,6 +1750,7 @@ static void EnsureInit() {
             LogAddrState("crate(单值)@rebase", Reb(g_cfg.mapObj + (std::uint32_t)g_cfg.crateOff));
     }
     if (g_cfg.tankAddr) LogAddrState("tank", g_cfg.tankAddr);
+    InterlockedExchange(&g_inited, 2);   // v0.9.17：配置完整可用，等待方才会继续
 }
 
 // 热键：边沿触发，按住不连发
@@ -1665,12 +1867,19 @@ static void StepIfDue() {
                 (unsigned)ta, st, (long)hits, (long)shits);
         }
 
-        // v0.9.12：进对局后（map_obj 读得到）且箱子仍为 0，做一次全内存搜索
-        if (g_cfg.autoScan && beatCrates.empty() && beatNo >= 2) {
-            static bool s_scanned = false;
-            if (!s_scanned) {
-                s_scanned = true;
-                LogCrateCandidates();
+        // v0.9.14：扫描时机改多轮。v0.9.13 实测在启动后 13 秒就扫了，那时还在主菜单，
+        // 内存里没有箱子表，扫出来必然是文本垃圾（日志里 "(105,110)(97,112)" 就是 "in" "ap"）。
+        // 改为第 20/40/60 拍（约 3.5 / 7 / 10.5 分钟）各扫一次；一旦出合格候选就停止。
+        if (g_cfg.autoScan && beatCrates.empty()) {
+            static int s_scanRound = 0;
+            if (s_scanRound < 3 && beatNo >= 20 * (s_scanRound + 1)) {
+                ++s_scanRound;
+                Log("scan: 第 %d 轮扫描（第 %d 拍，约 %d 秒后）——此时应已进入对局，地图上最好有 1~2 个宝箱",
+                    s_scanRound, beatNo, beatNo * 10);
+                if (LogCrateCandidates() > 0) {
+                    s_scanRound = 3;
+                    RawLog("scan: 已找到结构合格的候选，停止后续轮次；把上面给的 map_obj 填进 ini 后重启即可");
+                }
             }
         }
 
@@ -1742,6 +1951,8 @@ static void StepIfDue() {
             const DWORD cutoff = now - 30000;
             std::string ulist;
             int un = 0;
+            // v0.9.17：与 NoteUnitSeen（hook 线程）共用同一个 map，遍历+erase 必须持锁
+            SeenLock();
             for (std::map<std::uint32_t, DWORD>::iterator it = g_seenUnits.begin();
                  it != g_seenUnits.end(); ) {
                 if ((long)(it->second - cutoff) < 0) { it = g_seenUnits.erase(it); continue; }
@@ -1751,6 +1962,7 @@ static void StepIfDue() {
                 ++un;
                 ++it;
             }
+            SeenUnlock();   // 写日志要落盘，先把锁放掉
             if (un) Log("units #%d: 最近30秒 %d 个单位（被框选/被命令的）:%s",
                         beatNo, un, ulist.c_str());
         }
@@ -2064,8 +2276,19 @@ static bool InstallSelfHook() {
     }
 
     unsigned char patch[5] = {0xE9, 0, 0, 0, 0};
-    const std::int32_t rel =
-        (std::int32_t)((std::intptr_t)(void*)&HookEntry - ((std::intptr_t)g_hookTarget + 5));
+    // v0.9.17：E9 rel32 只能跳 ±2GB。DLL 若被加载到 0x7F000000 以上，
+    // 与 g_hookTarget 的距离会溢出 int32，写下去就是跳到野地址直接崩。
+    const std::intptr_t relI =
+        (std::intptr_t)(void*)&HookEntry - ((std::intptr_t)g_hookTarget + 5);
+    if (relI > (std::intptr_t)2147483647 || relI < -(std::intptr_t)2147483647 - 1) {
+        std::snprintf(buf, sizeof(buf),
+                      "selfhook: rel32 超范围（%ld 字节），E9 跳不过去，拒绝安装",
+                      (long)relI);
+        RawLog(buf);
+        VirtualProtect((void*)(std::uintptr_t)g_hookTarget, 5, oldProt, &oldProt);
+        return false;
+    }
+    const std::int32_t rel = (std::int32_t)relI;
     const unsigned char* rp = (const unsigned char*)&rel;
     for (int i = 0; i < 4; ++i) patch[1 + i] = rp[i];
 
@@ -2257,7 +2480,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.13 已进入 gamemd.exe 进程（日志写 UTF-8 BOM；只读诊断 + 搜箱子表）");
+    RawLog("load: AutoCrateHook v0.9.17 已进入 gamemd.exe 进程（线程安全修订；从 0x00400000 起扫）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -2357,24 +2580,42 @@ static unsigned __stdcall WorkerThread(void*) {
 static void LogHookState(const char* when) {
     // v0.7.3：先打页状态。实测 ReadProcessMemory 对未提交页会给出全零，
     // 单看字节值会把「地址无效」误读成「hook 被清零」。
-    LogAddrState(when, 0x004D9427);
+    // v0.9.17：查实际 hook 点 g_hookTarget。加壳/平移后真实点会离开 0x4D9427，
+    // 写死原地址在重定位场景下永远报「原版 call / 全零」，把排查带偏。
+    const std::uint32_t ta = g_hookTarget;
+    LogAddrState(when, ta);
+    if (ta != 0x004D9427) LogAddrState("hook@vanilla", 0x004D9427);
 
     unsigned char b[5] = {0};
     SIZE_T got = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)0x004D9427, b, 5, &got) || got != 5) {
-        RawLog("hookstate: 0x4D9427 读取失败 —— 若上一行 State 是 RESERVE/FREE，说明该地址无效");
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)ta, b, 5, &got) || got != 5) {
+        char nb[200];
+        std::snprintf(nb, sizeof(nb),
+                      "hookstate: 0x%08X 读取失败 —— 若上一行 State 是 RESERVE/FREE，说明该地址无效",
+                      (unsigned)ta);
+        RawLog(nb);
         return;
     }
     const bool vanilla = (b[0] == 0xE8 && b[1] == 0xC4 && b[2] == 0x44 && b[3] == 0x23 && b[4] == 0x00);
     const bool allZero = (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0);
     char buf[280];
     std::snprintf(buf, sizeof(buf),
-                  "hookstate(%s): 0x4D9427 = %02X %02X %02X %02X %02X → %s",
-                  when, b[0], b[1], b[2], b[3], b[4],
+                  "hookstate(%s): 0x%08X = %02X %02X %02X %02X %02X → %s",
+                  when, (unsigned)ta, b[0], b[1], b[2], b[3], b[4],
                   vanilla ? "原版 call 0x70D8F0（hook 未装）"
                           : (allZero ? "全零（看上一行 State，多半是未提交页）"
                                      : "已被改写（hook 装上了）"));
     RawLog(buf);
+}
+
+// v0.9.17：bootstrap —— 由 DllMain 用原生 CreateThread 起，只负责「等加载器锁放开
+// 之后再 _beginthreadex」，这样 CRT 线程初始化发生在 DllMain 之外。
+static DWORD WINAPI BootstrapThread(LPVOID) {
+    Sleep(10);
+    unsigned tid = 0;
+    uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &tid);
+    if (th) g_thread = (HANDLE)th;
+    return 0;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
@@ -2397,9 +2638,12 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         // 它就能被正常识别并挂钩（FindDLLs: Recognized DLL: "BoardingDistance.dll"）。
 #if AUTOCRATE_USE_THREAD
         if (InterlockedExchange(&g_worker_started, 1) == 0) {
-            unsigned threadId = 0;
-            uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
-            if (th) g_thread = (HANDLE)th;
+            // v0.9.17：DllMain 里不再直接 _beginthreadex。
+            // 它走 CRT 每线程初始化，而 DllMain 运行在加载器锁内，两者叠加有
+            // 死锁/初始化顺序风险（微软文档不推荐）。改为起一个极薄的 bootstrap：
+            // 原生 CreateThread（不碰 CRT），它自己等 DllMain 返回后再 _beginthreadex。
+            HANDLE hb = CreateThread(nullptr, 0, BootstrapThread, nullptr, 0, nullptr);
+            if (hb) CloseHandle(hb);
         }
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
