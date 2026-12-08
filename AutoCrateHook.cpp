@@ -1,35 +1,37 @@
-// AutoCrateHook.cpp  v0.9.19  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.20  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.19（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.19” 开头，
-//     且 DllMain 里是 _beginthreadex（不再有 BootstrapThread）。
+//  ★ 版本标记：v0.9.20（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.20” 开头，
+//     且日志出现 `scan: 第 1 轮扫描（第 2 拍，约 20 秒）`。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
+//  v0.9.20 首轮扫描提前到第 2 拍（实测 v0.9.19 拿不到箱表线索）
+//     v0.9.19 实机日志（20:36:29 起，11 拍约 110 秒）显示：load/pin/thread 全部正常、
+//     游戏能启动，但 scan:/str:/xref: 一行都没有 —— 因为首轮扫描定在第 20 拍（200 秒），
+//     日志没跑到那时。改为第 2 拍先扫一次（约 20 秒出结果），不合格再 20/40/60 拍重试。
+//     早期扫描即使撞上主菜单，也只会得到「无合格候选」，不会污染结论
+//     （低址文本噪声已由 ASCII 4 字节判定 + 256 槽空槽≥200 验证挡住）。
+//
 //  v0.9.19 回退两处导致「游戏启动不了」的改动（v0.9.17 引入）
-//     ① DllMain：v0.9.17 改成 CreateThread 起 BootstrapThread、由它在 10ms 后
-//        再 _beginthreadex。CreateThread 起的线程在 /MT 静态 CRT 下没有 CRT 每线程数据，
-//        它再调 _beginthreadex 就会在启动阶段崩。回退为 v0.3.18～v0.9.16 一直在用、
-//        已验证可启动的写法：DllMain 里直接 _beginthreadex。
-//     ② EnsureInit：v0.9.17 的三态在见 g_inited==1 时 Sleep(1) 最多等 3 秒；而它在
-//        hook 回调（游戏主线程）里也会被调用，主线程一旦被卡住就是「启动不了」。
-//        回退为非阻塞：抢到 0 的线程负责加载，其余线程立即返回。
-//     保留 v0.9.17 其余 4 项（g_seenUnits 临界区、SendMove 主线程守卫、
-//     E9 rel32 范围检查、LogHookState 用 g_hookTarget），它们不参与启动路径。
+//     ① DllMain 从「CreateThread + BootstrapThread 里 _beginthreadex」回退为
+//        DllMain 里直接 _beginthreadex（CreateThread 起的线程在 /MT 下无 CRT 每线程数据，
+//        再调 CRT 函数就崩）；
+//     ② EnsureInit 从「三态 Sleep 等待」回退为非阻塞（hook 回调在主线程，
+//        等待会把游戏卡住）。v0.9.17 其余 4 项保留。
 //
 //  v0.9.18 修两处编译错误（CI 上 MSVC 报 C4473 / C2660）
 //     ① 953 行：字面量 "Crate at %d,%d" 被当格式串 → % 转义为 %%d；
 //     ② 1103 行：RawLog 只收一个 const char* → 先 snprintf 到 buf 再 RawLog。
 //
-//  v0.9.17 按用户 6 条代码审查逐项修（线程安全 + 诊断）
-//     ① g_seenUnits 双线程裸访问 → CRITICAL_SECTION 懒初始化 + SeenLock/SeenUnlock；
-//     ② EnsureInit 先置位再加载 → 三态（v0.9.19 已回退为非阻塞）；
-//     ③ worker 线程直接调 MoveTo → SendMove 加 g_lastDriver==1 守卫，只记不发；
-//     ④ DllMain 调 _beginthreadex → 改 CreateThread + BootstrapThread（v0.9.19 已回退）；
-//     ⑤ E9 rel32 无范围检查 → 判 ±2GB，超范围记日志 + 恢复页保护 + 拒装；
-//     ⑥ LogHookState 硬编码 0x004D9427 → 改用 g_hookTarget，另打 hook@vanilla 对照。
-//
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
+//
+//  实机已知（v0.9.19 日志，2026-12-08 20:36）：
+//     gameenmd.exe base=0x00400000，SizeOfImage=0x57000，DllChar=0x8100（无 DYNAMIC_BASE）
+//     .text 0x1000/0x2CB13，.rdata 0x2E000，.data 0x3F000，.rsrc 0x41000，壳节 0x52000
+//     0x0087F7E8（社区 map_obj）State=RESERVE、RVA 0x47F7E8 不在任何节 → 该 exe 上无效
+//     0x004D9427 处为 00 B6 69 01 00（非原版 E8 C4 44 23 00）；reloc 命中 0x0249FAE0
+//     .inj 的 4D9427=AutoCrate_Tick,5 仍注释 → Syringe 回调 0 次，全靠工作线程驱动
 #ifndef AUTOCRATE_USE_THREAD
 #  define AUTOCRATE_USE_THREAD 1
 #endif
@@ -1860,18 +1862,26 @@ static void StepIfDue() {
                 (unsigned)ta, st, (long)hits, (long)shits);
         }
 
-        // v0.9.14：扫描时机改多轮。v0.9.13 实测在启动后 13 秒就扫了，那时还在主菜单，
-        // 内存里没有箱子表，扫出来必然是文本垃圾（日志里 "(105,110)(97,112)" 就是 "in" "ap"）。
-        // 改为第 20/40/60 拍（约 3.5 / 7 / 10.5 分钟）各扫一次；一旦出合格候选就停止。
+        // v0.9.20：首轮扫描提前到第 2 拍（约 20 秒）。
+        // v0.9.19 实机日志只跑到第 11 拍（110 秒），而首轮定在第 20 拍（200 秒）——
+        // 结果 scan:/str:/xref: 一行都没出现，用户拿不到任何箱表线索。
+        // 现在第 2 拍先扫一次（快出结果），不合格再按 20/40/60 拍重试；
+        // 每拍间隔约 10 秒。低址文本噪声由 ASCII 判定 + 256 槽空值验证挡住，
+        // 早期扫描即使撞上主菜单也只会「无合格候选」，不会污染结论。
         if (g_cfg.autoScan && beatCrates.empty()) {
             static int s_scanRound = 0;
-            if (s_scanRound < 3 && beatNo >= 20 * (s_scanRound + 1)) {
+            static const int kScanDue[4] = {2, 20, 40, 60};
+            if (s_scanRound < 4 && beatNo >= kScanDue[s_scanRound]) {
+                const int round = s_scanRound + 1;
                 ++s_scanRound;
-                Log("scan: 第 %d 轮扫描（第 %d 拍，约 %d 秒后）——此时应已进入对局，地图上最好有 1~2 个宝箱",
-                    s_scanRound, beatNo, beatNo * 10);
+                Log("scan: 第 %d 轮扫描（第 %d 拍，约 %d 秒）——进入对局后地图上放 1~2 个宝箱最准",
+                    round, beatNo, beatNo * 10);
                 if (LogCrateCandidates() > 0) {
-                    s_scanRound = 3;
+                    s_scanRound = 4;
                     RawLog("scan: 已找到结构合格的候选，停止后续轮次；把上面给的 map_obj 填进 ini 后重启即可");
+                } else if (s_scanRound < 4) {
+                    Log("scan: 本轮无合格候选，下一轮在第 %d 拍（约 %d 秒后）",
+                        kScanDue[s_scanRound], (kScanDue[s_scanRound] - beatNo) * 10);
                 }
             }
         }
@@ -2473,7 +2483,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.19 已进入 gamemd.exe 进程（已回退启动路径改动）");
+    RawLog("load: AutoCrateHook v0.9.20 已进入 gamemd.exe 进程（首轮扫描已提前到第 2 拍）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
