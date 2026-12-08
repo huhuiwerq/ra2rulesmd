@@ -1,323 +1,38 @@
-// AutoCrateHook.cpp  v0.9.4  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.6  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.4
+//  ★ 版本标记：v0.9.6（按用户要求，注释只保留最近 3 次更新）
 //     第 1 行就是文件名 + 版本号。识别手上这份是不是这一版，看三点：
-//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.4” 开头
-//       · 日志里出现 `hookstat #N: 目标=... E9 仍在（没被覆盖），被调用 X 次`
-//       · 被调用次数若一直是 0，说明 hook 点不在「框选/警戒」这条路上
-//     本文件是唯一需要的源文件，不再依赖 AutoCrate_SyringeCompat.h 或 .def。
+//       · 第 1 行以 “// AutoCrateHook.cpp  v0.9.6” 开头
+//       · 日志里出现 `map: 采用 0x15C/20/+8 …`（偏移 / 步长 / 格内偏移 三元组）
+//       · 进对局后 `hb: AutoCrate_Tick` 出现，心跳箱子数不再是 0
+//     本文件是唯一需要的源文件，不依赖 AutoCrate_SyringeCompat.h 或 .def。
+//  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.4 修编译错误 C2065: 'g_hookTarget': undeclared identifier
-//      v0.9.3 的心跳在 1722 行读 g_hookTarget，而它定义在 1819 行 —— 又是前向引用。
-//      （同类问题已是第四次：C2065 g_cfg / C3861 LogHookState / g_hookAdapted / 本次）
-//      现在 g_hookTarget 前移到 433 行（g_hookAdapted 旁），并做了一次全文件核查：
-//      33 个文件级全局变量，定义行 vs 首次使用行全部合规。
-//      ⚠ 今后新增全局变量，必须同时核对「定义行 < 首次使用行」，不能只看函数。
+//  v0.9.6 修「坦克进入载具时游戏崩溃」：
+//      AutoCrate_Tick 是 Syringe 装在 0x004D9427 的回调，它的补调与返回必须是
+//      原地址 0x0070D8F0 / 0x004D942C。v0.9.4 里这两个值被 reloc 平移成
+//      0x02683FA9 / 0x024AFAE5（那是「真实代码副本」的地址），跳过去就是另一段
+//      代码——于是坦克进载具、这条 call 第一次被真正调用时立刻崩。
+//      现在改用固定常量 kVanillaSyringe / kResumeSyringe；
+//      自己做的那条 hook（HookEntry）继续用平移后的 g_resumeAddr，两条路各用各的。
 //
-//  v0.9.3 回答「装上了为什么没反应」：
-//      v0.9.2 实机已成功写入 —— `selfhook: 0x0244FAE0 现场 = E8 C4 44 23 00`
-//      → `已安装 —— 现在 = E9 CB 52 29 78`，目标算出来正是本 DLL 的 HookEntry。
-//      但 `hb:` 一次都没出现。原因：0x70D8F0 这个函数（BoardingDistance 用的同一个）
-//      是「单位进出建筑/运输载具」的处理，框选坦克、按警戒键都不走它。
-//      所以新增 hookstat 行：每隔 10 秒报「目标地址首字节是否还是 E9 + 被调用几次」。
-//      0 次 = hook 装对了但这条路根本没人走 → 必须换驱动方式，不能再等它。
+//  v0.9.5 找到箱子读不到的真原因：
+//      进对局前 map_obj 是 RESERVE，进对局后才 COMMIT——此前每拍「槽位全空」
+//      都是在还没建 MapClass 时读的。进对局后的真实数据：
+//        +0x158: 00000000 40B51800 0000149F 0082008A
+//        +0x15C:          40B51800 0000149F 0082008A FFFFFFFF
+//        +0x170: 00000000 00000000 FFFFFFFF 00000000
+//      · 0x170-0x15C = 0x14 → 步长是 0x14（不是 0x10）
+//      · 0082008A = x130/y138，落在槽内 +0x08（不是 +0x0C）
+//      · 按 +0x0C 读正好取到 FFFFFFFF（空标记）→ 每拍都报「槽位全空」
+//      于是支持「偏移:步长:格内偏移」整组候选（ini 的 crate_combos），逐组打分。
 //
-//  v0.9.2 修 v0.9.1 的两个「覆盖」缺陷：
-//      v0.9.1 实机日志已经搜对了 —— `reloc: 命中 1 处，采用 0x0247FADC（delta=+1FA66B5）`，
-//      但随后安装仍报 `0x004D9427 现场 = 00 00 00 00 00`，因为：
-//        ① InstallSelfHook 里 `if (g_cfg.selfHookTarget) g_hookTarget = ...` 又把 ini 值写回去；
-//        ② EnsureInit 里 `g_resumeAddr = g_cfg.resumeAddr` 会把平移后的跳回/补调地址重置。
-//      现在用 g_hookAdapted 标志挡住这两处：适配过就一律不再用 ini 原值覆盖。
+//  v0.9.4 修编译错误 C2065: 'g_hookTarget'：心跳在 1722 读它，定义却在 1819。
+//      已前移到 433（g_hookAdapted 旁），并做全文件 33 个全局变量的顺序核查。
 //
-//  v0.9.1 加「加壳版自救」：
-//      v0.9.0 实机发现运行时主模块 SizeOfImage=0x52000（328 KB）、DllChar=0x8100，
-//      而用户上传的 gamemd.exe 是 0x793000 / 0x0000 —— 跑的是壳（3DM 整合版），
-//      真实程序被解压到别处，所以全部「相对 0x400000」的地址落空。
-//      关键性质：整体平移不改变 call 的相对偏移，E8 C4 44 23 00 会原样留在内存。
-//      所以现场不是原版时，全地址空间搜这 5 个字节，命中处就是真实 hook 点，
-//      并把 hook 目标 / 跳回地址 / 被覆盖的 call 目标一起平移（日志 reloc: 行）。
-//
-//  v0.9.0 改为自己做 inline hook，不再依赖 Syringe 的 .inj：
-//      静态核对用户上传的 gamemd.exe（md5 fe2301a1f48841aa084aade100b25335）：
-//        · DllCharacteristics = 0x0000（未设 DYNAMIC_BASE）
-//        · 节表只有 .text/.rdata/.data/.rsrc，**没有 .reloc**
-//        → 该 exe 物理上不可能被 ASLR 重定位，必然在 0x400000，delta 恒为 0。
-//        · 0x004D9427 静态字节 = E8 C4 44 23 00（call 0x70D8F0），地址正确。
-//      所以运行时「Protect=0x4 + 全零」只能解释为：写入的内容是 0 ——
-//      Syringe 把导出名解析成 0 地址后，写进去的就是 5 个零。
-//      于是 v0.9.0 自己 VirtualProtect + 写 E9 rel32 跳到 HookEntry，
-//      校验不通过（已被别人改过）就一律不装，只报告。
-//
-//  v0.8.4 把「地址基准错位」从诊断变成生效：
-//      v0.8.2 日志里，四个绝对 VA 同时失效 ——
-//        0x004D9427 是 COMMIT + PAGE_READWRITE + 全零（代码页不该如此）
-//        map_obj / select / crate 三个槽全是 RESERVE（未提交）
-//      失效方式完全一致，说明是同一个根因：exe 没加载在 0x400000。
-//      于是新增 delta = GetModuleHandleA(nullptr) - 0x400000，
-//      Reb() 对所有「exe 映像内静态 VA」统一加 delta；delta=0 时原样返回，零回归。
-//      [game] rebase = 1 控制开关；[tank] addr 是堆地址，永不换算。
-//
-//  v0.8.3 追查「hook 装不上」的地址基准问题：
-//      v0.8.2 实机日志已经拿到两个关键事实：
-//        ① syringe.log 出现 Recognized DLL: "AutoCrateHook.dll"（DllMain 极简化有效）
-//        ② exports: AutoCrate_Tick=有（导出名没问题）
-//      但 0x4D9427 处 State=COMMIT、Protect=0x4（PAGE_READWRITE）、内容全零 ——
-//      代码页不可能是可读写。静态分析确认该 VA 是 `E8 C4 44 23 00`（call 0x70D8F0），
-//      所以唯一解释是 exe 未加载在 0x400000（被 ASLR 重定位），Syringe 按 exe 头的
-//      ImageBase 算出的 hook 地址整体错位。
-//      新增 LogMainModuleBase()：读主模块真实基址，按 RVA(0xD9427) 换算真实地址，
-//      两种位置各读一次，并直接把「.inj 应该写的那一行」算出来写进日志。
-//
-//  v0.8.2 只加一处保险：
-//      给 LogSelfExports 补前置声明。核对后它本来就「定义 460 / 调用 1728」顺序正确，
-//      不会报 C3861；但这类「先定义、后被更晚函数调用」的自检函数已经引发过三次
-//      同类错误（C2065 g_cfg、C3861 LogHookState），统一加声明成本为零，防挪动。
-//
-//  v0.8.1 补一项自检（导出名）：
-//      hook 装不上的原因除了 DllMain 太重，另一个高频原因是「.inj 里的名字在
-//      导出表里不存在」。现在 DLL 自己解析自身 PE 导出表并写进日志：
-//        exports: AutoCrate_Tick=有  _AutoCrate_Tick@4=有  → .inj 应写 4D9427=AutoCrate_Tick,5
-//      这样不必装 Visual Studio、也不必跑 dumpbin /exports，日志就能回答。
-//     若打出来是「AutoCrate_Tick=无」，.inj 第一行改成 4D9427=_AutoCrate_Tick@4,5。
-//
-//  v0.8.0 按参考实现 v29 的形态改三处（目标：让 hook 真正装上）：
-//      ① DllMain 极简化。v29 的 DllMain 只有一行日志，它就能被 FindDLLs 识别并挂钩；
-//         我们这边在 DllMain 里做了写多次日志、PIN、CreateMutex、_beginthreadex，
-//         探测式加载时这些开销很可能是「DLL 不进 Recognized 名单」的原因。
-//         现在 DllMain 只留「记句柄 + _beginthreadex」，其余搬进 ThreadPrologue()。
-//      ② .inj 回到 v29 实测可用的裸十六进制写法 `4D9427=AutoCrate_Tick,5`
-//         （v0.7.1 改成带 0x 与空格属无依据的猜测，已撤回）。
-//      ③ 新增 units 记录：框选后引擎会给这批单位逐个走 Mission_Enter，钩子每次都能
-//         拿到 ESI。把最近 30 秒出现过的单位地址列出来，就是「哪些坦克被选中」的答案，
-//         不需要预先填 [tank] addr，也不需要 MapClass / UnitClass 的静态地址。
-//
-//  v0.7.3 修「hookstate 读数不可靠」并补地址有效性判据：
-//      实机日志（v0.7.2）里 hookstate 三次读数在 `00 00 00 00 00` 与
-//      `E8 C4 44 23 00` 之间跳，看着像「hook 被清了又装回」。真相是：
-//      ReadProcessMemory 对「未提交(MEM_RESERVE/FREE)」的页会失败或给零值，
-//      单看字节值会把「这个地址根本无效」误判成「hook 被清零」。
-//      现在 ① 新增 LogAddrState()：先 VirtualQuery 打 State/Protect，再读前 16 字节；
-//           ② LogHookState 改成先打页状态，再按 E8 C4 44 23 00 / 全零 / 已改写三态判定；
-//           ③ EnsureInit 末尾对 map_obj / select / 各 crate 候选 / tank 各打一次页状态 ——
-//              同份日志里 `diag-slot: 0087F940=~~`（读失败）已经提示社区偏移可能不适用，
-//              这组 addr(...) 行就是「地址到底是真有效还是根本没提交」的判据。
-//
-//  v0.7.2 修编译错误 + 补一条诊断：
-//      ① C3861: 'LogHookState': identifier not found —— ThreadBodyImpl（约 1490 行）
-//         调它，而定义在 DllMain 之前（约 1533 行）。现在在 RawLog 之前加了前置声明。
-//      ② 走查全文件「调用行 < 定义行」的前向引用：只有 LogHookState 一处真错；
-//         ActiveTankAddr 的 321 行是声明（正常），其余函数均先定义后使用。
-//      ③ 线程驱动且 [tank] addr=0 时，CheckGuard 会第一行就 return（if(!self) return），
-//         表现为「一切正常但什么都不做」。现在打一行明确提示并给出两条出路。
-//
-//  v0.7.1 修三处（双线程 / hook 自证 / .inj 语法）：
-//      ① 双线程：v0.3.19 的 InterlockedExchange 单实例标志只在「本模块实例」内有效，
-//         实测 Syringe 会加载出两个独立模块映像（各自 BSS 独立），两次 ATTACH 都看到
-//         标志为 0 → 各建一个线程、日志整份翻倍。改用命名互斥体（内核对象，跨实例）。
-//      ② 新增 LogHookState()：直接读 0x004D9427 的 5 字节（原版 E8 C4 44 23 00，
-//         已静态验证为 call 0x70D8F0）。DllMain 与线程 3 秒后各打一次，两次一对比
-//         就能定性：hook 到底装没装上，不必再靠 hb: 反推。
-//      ③ .inj 改成 "0x004D9427 = AutoCrate_Tick, 5"：Syringe 的解析格式串是
-//         "%p = %[^ "（%p 要 0x 前缀），旧写法裸十六进制+无空格很可能被静默跳过。
-//
-//  v0.7.0 修「ini 根本没被读」：
-//      实机日志（v0.6.3）里只有 beat/diag-tank，没有 map:/exec:/trigger: 三行
-//      配置回显，且「候选」只列了一个 0x15C —— 说明 EnsureInit 从未执行。
-//      原因：EnsureInit 只挂在 hook 回调里，.inj 没生效时 hook 一次都不调用。
-//      影响：ini 里的 tank.addr / radius / crate_offs 全部被忽略，跑的是代码默认值。
-//      现在 ① EnsureInit 挪进 StepIfDue 开头（幂等，hook 与线程都调也只加载一次）；
-//           ② 新增 [trigger] require_guard：设 0 可跳过「必须先警戒」的门槛，
-//              便于在无 hook 环境下先验证巡逻/捡箱链路；
-//           ③ 线程驱动时用 ini 的 tank.addr 自己调 CheckGuard，补上警戒检测。
-//
-//  v0.6.3 修「彻底静默」：
-//      实机日志（v0.6.2）只有 load / pin 两组行，连 hb: 都没有 —— 说明 .inj 没生效、
-//      hook 一次都没被调用；而 v0.6.0 起又把工作线程默认关掉，于是完全没有驱动，
-//      一步都不会跑。现在：
-//        ① AUTOCRATE_USE_THREAD 默认改回 1（步进锁已能防双驱动互踩）；
-//        ② 新增 g_lastDriver，心跳行末尾打「驱动=hook / 线程 / 无」，
-//           以后不必再靠 hb: 有没有出现来猜 hook 是否装上。
-//
-//  v0.6.2 修编译错误（用户 GitHub Actions 实测）：
-//      C2065: 'g_cfg': undeclared identifier，报在 ActiveTankAddr 那一行。
-//      原因：ActiveTankAddr() 定义在文件前部，而 g_cfg 定义在 Cfg 结构之后。
-//      现在前部只留函数声明，实现挪到 static Cfg g_cfg; 下面。
-//
-//  v0.6.1 两处修复（自锁 + dump 刷屏）：
-//      ① CheckGuard 的「解除」条件加入「自己下发的移动」排除：MoveTo 会把 mission
-//         变成 Move(2)/QMove(3)，旧逻辑把它当玩家取消警戒，于是第一单下达后立刻自关。
-//         现在 target.active / patrol.active 成立且 mission ∈ {2,3} 时不清 guardActive。
-//      ② mission_off 未标定时的候选 dump 只对「当前选中单位」执行，并做 2 秒限流，
-//         否则一进地图就按单位逐个打 8 行，日志会爆。
-//
-//  v0.6.0 按用户 code review 落实 8 项（P0-1..3 + 建议 1..8）：
-//      P0-1 下发方式：SendMove 原先把「格索引 y*W+x」写进 Destination 字段，
-//           而该字段是 CoordStruct*，引擎会当指针解引用 → 不动或直接 IE。
-//           现改为调 UnitClass::MoveTo 虚函数（vtable + moveto_vt_off，默认 0x4FC），
-//           参数 CoordStruct{(x<<8)+128, (y<<8)+128, 0}；dest_off/mission_off 删除。
-//      P0-2 双驱动：AUTOCRATE_USE_THREAD 默认改 0，并给 StepIfDue 加步进锁，
-//           即便线程与 hook 同时跑也只允许一个进入 Tick。
-//      P0-3 敌方误接管：新增 require_selected，用 select_addr（默认 0x0087F900）
-//           里的「当前选中对象」做准入，敌方单位进警戒不会被接管。
-//      建议 1 mission_off 候选 dump 从 +0x20~+0x38 扩到 +0x00~+0x100。
-//      建议 2 箱子打分要求坐标在地图内，且连续两拍一致才缓存。
-//      建议 3 去掉第二个 base（map_obj 的 vtable 字段），改 map_obj_is_ptr 显式切换。
-//      建议 4 地图宽高可配（map_w/map_h），不再写死 128 宽导致串格。
-//      建议 5 删掉旧链式读箱兜底（base=0x0087F940 那条链结构已知不对）。
-//      建议 6/7 hook 回调：先补调原函数再跑自己的逻辑；嵌套时仍补调；EAX 直接取返回值。
-//      建议 8 日志里的版本字符串统一到 v0.6.0。
-//
-//  v0.5.1 两件事：① 彻底删除模拟鼠标；② 箱子改从 MapClass 槽位读
-//      ① 用户明确要求「任何环节不需要模拟鼠标」。v0.4.x 那套
-//         模拟鼠标（格坐标换算 + 键盘鼠标注入）的实现整段删除，不再有「默认关」
-//         这种半吊子状态 —— 代码里不存在鼠标模拟，下发只剩写内存字段一条路。
-//      ② 用户同时提供了 GrizzlyCrateBot.cpp，里面给出箱子的真实结构：
-//         箱子在 MapClass（0x0087F7E8）的槽位数组，候选偏移 0x15C/0x158/0x170，
-//         stride 0x10，槽内 +0x0C 是格坐标（低 16 位 x、高 16 位 y，0xFFFFFFFF 空槽）。
-//         这解释了为什么此前 0x0087F940 那条「链」永远读出 0 个箱子 —— 结构不对。
-//         现在 ReadCrates 先读 MapClass 槽位，读不到才退回旧的链式读法。
-//
-//  v0.5.0 改回「手动警戒触发」，并按用户要求停用模拟鼠标
-//      用户原话要点：不要模拟鼠标；在游戏中选中坦克、手动按警戒，这辆坦克才去捡箱；
-//      警戒是手动操作，进入后除非手动取消就一直捡；程序顺序 = 收到警戒指令 →
-//      判断是否指定坦克 → 是则进入捡箱任务。
-//
-//      实现：
-//        ① 警戒检测挂在已有的 hook 落点 0x004D9427（Mission_Enter 空闲分支）。
-//           参考插件 BoardingDistance 正是挂这里，回调里的 R->ESI() 就是单位对象
-//           —— 也就是说「坦克对象地址」由 hook 直接给出，不需要在 ini 里填。
-//        ② 读该单位 + [trigger] mission_off 的任务号；命中 guard_values
-//           （默认 5 = Guard、11 = AreaGuard）即判定为「进入警戒」，
-//           写日志 guard: 并置 g_guardActive；任务号离开这两个值即判定「解除警戒」。
-//        ③ 只有 g_guardActive 为真时 Tick 才干活（未警戒什么都不做）。
-//        ④ [tank] addr 若填了，则要求触发单位必须等于它（require_tank = 1）；
-//           留 0 则用 hook 给的那个单位。
-//        ⑤ 模拟鼠标改为默认停用：exec.mode = memory，[mouse] enable = 0。
-//
-//  v0.4.1 修「鼠标一次都没点」：
-//      实机日志（10:31:11）里 `write=0` 出现 16 次、`mouse:` 出现 0 次，
-//      原因是两处默认值叠加 ——
-//        ① `[exec] mode` 缺省为 "memory"，而游戏目录那份 ini 仍是旧版、
-//           没有 mode 也没有 [mouse] 段，于是走内存分支，tank.addr=0 直接返回；
-//        ② 鼠标分支当时也受 `write` 这个总开关约束，write=0 就什么都不点。
-//      做法：`mode` 缺省改为 "mouse"；鼠标点击改用独立的 `[mouse] enable`
-//            （默认开），`write` 从此只管「写内存」那条老路径。
-//      于是：即使 ini 是旧的、即使箱子链读不到、即使没填 tank.addr，
-//            选中的坦克也会按巡逻方向真的走起来 —— 这正是原本就该有的行为。
-//      另加兜底：锚点没标定时暂用「屏幕中心 ↔ 格(anchor_cell_x, anchor_cell_y)」，
-//            并在日志里明说「位置可能偏，按 [mouse] 说明标一次即可」。
-//
-//  v0.4.0 换驱动方式：游戏内命令（右键点击）+ 警戒，不再写游戏内存
-//      背景：此前靠「写内存字段 dest_off / mission_off」下发移动，这需要
-//      tank.addr 与两个偏移全对；而这两个偏移在这个 exe 里同样没法标定，
-//      且写错字段会把单位写进非法状态。
-//      新做法（用户提的方案）：
-//        ① 玩家在游戏里自己选中那辆坦克（或任意车辆）—— 程序不读它的对象地址；
-//        ② 程序每个决策周期先发一次警戒键（默认 G），让坦克保持警戒、遇敌自动反击；
-//        ③ 需要去某个箱子时，把「格坐标」换算成屏幕像素，发一次真实右键点击，
-//           由游戏自己的寻路与任务系统把坦克开过去，到格后箱子被拾取；
-//        ④ 程序看着箱子从链表里消失，就算捡成功 —— 与旧逻辑完全一致。
-//      收益：不写游戏内存（崩不了、也不会被判非法状态），少标定两个偏移；
-//      代价：要标定一次「格子 → 屏幕」的锚点（[mouse] 段四个值 + tile 尺寸）。
-//      半径过滤：读不到坦克位置时自动退化为「全图按坐标顺序捡」，不再依赖 tank.addr。
-//
-//  v0.3.20 加标定诊断（不改任何行为）：
-//      v0.3.19 的 670 行实机日志里，`箱子 0 个` 出现 167/167 次、坦克位置
-//      167/167 全「读不到」、`已捡 0`。原因已经明确两半：
-//        ① 坦克：[tank] addr = 0x00000000，ReadTankPos 第一行就 return false
-//           —— 不是代码错，是 ini 里还没填坦克对象地址；
-//        ② 箱链：[game] base = 0x0087F940 是 YR 1.001 的社区值，而日志里
-//           next=0 / next 非指针 / 指针槽不可读 三种状态交替出现 → 这个地址
-//           大概率不对（换引擎版本、换 MOD、或换局后地址就变了）。
-//      做法：新增 [diag] slots，心跳时把每个候选地址的原始 DWORD 打出来；
-//            坦克那一行则打出 addr、两处偏移是否可读、以及换算出的格坐标。
-//            只是「多看几眼」，不参与决策、不写内存。
-//
-//  v0.3.19 修「双线程」：
-//      v0.3.18 实机日志每行都写两遍，两个 tid（17684 / 14116）同时跑 ——
-//      两次 DLL_PROCESS_ATTACH 各建了一个工作线程，PIN 之后两个都活着，
-//      于是巡逻指令被重复下达、下达/巡逻计数各算两遍。
-//      做法：加一次性标志 g_worker_started，用 InterlockedExchange 抢，
-//            只有第一个 ATTACH 能建线程，后来的只写一行「跳过重复创建」。
-//      交付包同时精简为 4 个文件（CMakeLists.txt / .cpp / .inj / .ini）。
-//
-//  v0.3.18 改用 _beginthreadex 创建线程：
-//      前三版的实机日志一直是「有 load:、没有 thread-boot:」。
-//      CreateThread 不初始化 CRT 的每线程数据，/MT 静态 CRT 下线程可能在
-//      真正进入 WorkerThread 之前就崩掉（所以连第一句纯 Win32 日志都留不下）。
-//      做法：① 顶部 include <process.h>；
-//            ② WorkerThread 签名改成 _beginthreadex 要的
-//               `static unsigned __stdcall WorkerThread(void*)`；
-//            ③ DllMain 里 CreateThread 换成 _beginthreadex，日志里带上 tid。
-//      v0.3.17 的 PIN 模块保留（防 FreeLibrary 撤走线程指令页），两者互补。
-//
-//  v0.3.17 修「线程一行都没执行」：
-//      v0.3.16 实机日志仍是四行 load:，连 thread-boot: 都没有。
-//      而 thread-boot: 走的是纯 Win32（RawBootLog），g_logPath 也已经算好，
-//      写不出来只可能是「WorkerThread 根本没被执行」——不是执行时崩了。
-//      DllMain 里 CreateThread 建好的线程要等 loader lock 释放才真正开始跑；
-//      如果这期间 DLL 被 FreeLibrary 探测性卸载，线程启动时指令页已经撤销，
-//      结果就是静默消失、顺手把游戏拖崩（v0.3.13 日志里 load: 同秒两遍，
-//      就是探测 + 正式各加载一次的证据）。
-//      做法：① DllMain 里先用 GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_PIN)
-//            把自己钉在进程里，FreeLibrary 只减引用计数、不会真的卸载；
-//            ② 日志新增 pin: 一行，钉住成功与否一眼可见；
-//            ③ 线程创建后再补一行提示，说明 thread-boot: 缺失意味着什么。
-//
-//  v0.3.16 修「线程起来了但没跑」：
-//      v0.3.15 实机日志只有 load: 四行（含「工作线程已创建」），却始终没有
-//      thread: —— 线程进到了函数里，但 3 秒后那条日志没落盘。
-//      做法：① 线程第一条日志改用纯 Win32 手写（RawBootLog，不碰 snprintf /
-//            malloc / std::string），先把「线程确实进来了」钉死在日志里；
-//            ② 线程主体抽成 ThreadBodyImpl，外面用 __try/__except 兜住 ——
-//            线程里出任何异常只写一行 thread-crash 然后自己退出，
-//            绝不再带崩整个 gamemd.exe；
-//            ③ 改正两处过期注释（旧注释把配置名写成 AutoCrate_config.ini）。
-//      另外：配置文件只有 AutoCrateHook.ini 生效，日志第二行就是它的实际路径。
-//
-//  v0.3.15 修「启动不了游戏」：
-//      v0.3.14 在 DllMain 里 CreateThread，却仍保留了 DisableThreadLibraryCalls。
-//      本 DLL 用 /MT 静态 CRT，新线程要靠 DLL_THREAD_ATTACH 触发 CRT 的每线程
-//      数据初始化；一旦禁用这个通知，线程里第一次调用 snprintf / std::string /
-//      malloc 就可能直接崩 —— 表现就是游戏起不来。
-//      现在：① 去掉 DisableThreadLibraryCalls；② 线程第一句只用纯 Win32；
-//            ③ 线程可用 -DAUTOCRATE_USE_THREAD=0 编译期关掉（退回纯 hook 驱动）。
-//
-//  v0.3.14 起：不依赖 hook 也能工作（hook 装上就走 hook，没装上走工作线程）。
-//
-//  v0.3.12 起的自带日志：DllMain 一进就写一行，于是
-//      · 有 AutoCrateHook.log 且有 “load:” 行 → DLL 确实被加载了
-//      · 没有这个文件 → Syringe 根本没加载它（看 syringe.log 的 FindDLLs）
-//      · 有 load 但没 “hb:” 行 → DLL 进去了，但 hook 没装上（查 .inj）
-//
-//  与 v0.3.6 的区别（照参考实现 BoardingDistance 的机制重写）：
-//   v0.3.6：靠 .syhks00 段里一条全 0 声明让加载器认作 hook host，
-//           再用 CreateThread 起工作线程跑循环。
-//   v0.3.7：改用 <DLL名>.inj 文本给出 hook 清单（AutoCrateHook.dll.inj），
-//           逻辑挂在 AutoCrate_Tick 回调里，由游戏自己每帧把我们叫起来。
-//           没有段、没有握手、没有线程、DllMain 只写一行日志。
-//
-//  为什么挂 0x004D9427：
-//      那里是 `mov ecx,esi / call 0x70D8F0`（5 字节），Mission_Enter 的
-//      「没有进入目标」空闲分支，单选框选都走，频率足够当心跳。
-//      回调里**原样补调 0x70D8F0**（this = ESI）再把 EAX 放回去，然后跳回
-//      0x004D942C —— 与原版逐字节等价，这条 hook 不改变任何游戏行为。
-//
-//  行为（参数读 DLL 同目录 AutoCrateHook.ini —— 只有这一个配置文件生效）：
-//    读箱子链 → 按坦克周围 radius 格筛选 → 按顺序取最近/表头 → 半径内没箱子就巡逻
-//    exec.write=0 时只算不动（默认），确认偏移后再打开。
-//
-//  仅限单机。联机使用属于作弊。
-// ============================================================
+// ------------------------------------------------------------
+//  历史更新已按用户要求移除（旧版说明见各版本交付包）。
 
-// 是否用工作线程驱动逻辑。默认 1；若游戏仍起不来，编译时加 -DAUTOCRATE_USE_THREAD=0
-// 退回「只靠 hook」的模式（此时必须在游戏目录放好 AutoCrateHook.dll.inj）。
-// v0.6.3：默认重新打开工作线程。
-//   v0.6.0 关掉它是因为「线程与 hook 同时跑会互踩」；但同一版已经给 StepIfDue
-//   加了步进锁，双驱动现在只可能有一个进 Tick，安全性问题已消除。
-//   而不开线程的代价太大：实机日志（v0.6.2）只有 load/pin，连 hb: 都没有 ——
-//   .inj 没生效时 hook 一次都不调用，线程又关着，等于彻底静默、一步不跑。
-//   现在改成「hook 优先、线程兜底」：两个都开着，谁先到谁步进，靠锁互斥。
 #ifndef AUTOCRATE_USE_THREAD
 #  define AUTOCRATE_USE_THREAD 1
 #endif
@@ -784,6 +499,9 @@ struct Cfg {
     int crateSlots = 0x100;            // 槽位个数
     int crateScanMs = 0;               // 0 = 每次都读；>0 = 按毫秒节流自动扫偏移
     std::vector<int> crateOffCands;    // v0.5.2：候选偏移列表（空 = 只用 crate_off 单值）
+    // v0.9.5：(偏移, 步长, 格内偏移) 三元组候选，来自 ini 的 crate_combos。
+    // 实机日志证明 stride 与 cell 一旦配错，读到的永远是 FFFFFFFF，会被当成「槽位全空」。
+    std::vector<int> comboOff, comboStride, comboCell;
     // v0.6.0（建议 4）：地图实际宽高。cell = y*map_w + x，写死 128 会在大地图上串格。
     // 只要配置值 >= 实际宽高就不会串格，宁大不宁小；填错只会让编号变稀疏，不会读错格子。
     int mapW = 512;
@@ -962,6 +680,37 @@ static bool LoadCfg(Cfg& c) {
         }
     }
 
+    // v0.9.5：解析 crate_combos = 0x15C:0x14:0x08, 0x158:0x14:0x0C, ...
+    // 每项是「偏移:步长:格内偏移」，最多 8 组。空则退回「偏移列表 × 全局 stride/cell」的老路。
+    c.comboOff.clear();
+    c.comboStride.clear();
+    c.comboCell.clear();
+    {
+        const std::string combosStr = IniStr("map", "crate_combos", "");
+        size_t i = 0;
+        while (i < combosStr.size() && c.comboOff.size() < 8) {
+            while (i < combosStr.size() &&
+                   (combosStr[i] == ' ' || combosStr[i] == '\t' || combosStr[i] == ',')) ++i;
+            if (i >= combosStr.size()) break;
+            size_t j = i;
+            while (j < combosStr.size() && combosStr[j] != ',' && combosStr[j] != ' ' && combosStr[j] != '\t') ++j;
+            const std::string item = combosStr.substr(i, j - i);
+            const size_t c1 = item.find(':');
+            const size_t c2 = (c1 == std::string::npos) ? std::string::npos : item.find(':', c1 + 1);
+            if (c1 != std::string::npos && c2 != std::string::npos) {
+                const int a = ParseIntAuto(item.substr(0, c1));
+                const int b = ParseIntAuto(item.substr(c1 + 1, c2 - c1 - 1));
+                const int d = ParseIntAuto(item.substr(c2 + 1));
+                if (a > 0 && b > 0 && d >= 0) {
+                    c.comboOff.push_back(a);
+                    c.comboStride.push_back(b);
+                    c.comboCell.push_back(d);
+                }
+            }
+            i = j;
+        }
+    }
+
     c.resumeAddr = (std::uint32_t)IniNum("hook", "resume_addr", (long)c.resumeAddr);
     c.vanillaCall = (std::uint32_t)IniNum("hook", "vanilla_call", (long)c.vanillaCall);
 
@@ -1032,17 +781,23 @@ struct MapPick {
     int uniq = 0;    // 去重后格数
     int dup = 0;     // 重复格数
     int score = -1;  // 去重优先、重复扣分（GrizzlyCrateBot 的思路）
+    // v0.9.5：一组「偏移 / 步长 / 格内偏移」必须整体匹配，单独看偏移会误判。
+    int stride = 0;
+    int cellOff = 0;
 };
 
-// 在 (base, off) 处扫一遍槽位；只有 uniq>0 才把结果写回 out
-static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapPick& pick) {
-    if (!base || off <= 0 || g_cfg.crateStride <= 0 || g_cfg.crateSlots <= 0) return false;
+// v0.9.5：把 stride / cellOff 参数化 —— 实机数据显示 0x15C 与 0x170 相差 0x14，
+// 格坐标落在槽内 +0x08（0082008A → x=130,y=138），而我们此前一直按 stride=0x10、
+// cell=+0x0C 去读，取到的正好是 FFFFFFFF（空标记），于是每拍都报「槽位全空」。
+static bool ScanMapAtV(std::uint32_t base, int off, int stride, int cellOff,
+                       std::vector<Crate>& out, MapPick& pick) {
+    if (!base || off <= 0 || stride <= 0 || g_cfg.crateSlots <= 0) return false;
     std::vector<Crate> tmp;
     std::map<int, int> cnt;
     for (int i = 0; i < g_cfg.crateSlots; ++i) {
         const std::uint32_t p = base + (std::uint32_t)off +
-                                (std::uint32_t)i * (std::uint32_t)g_cfg.crateStride +
-                                (std::uint32_t)g_cfg.crateCellOff;
+                                (std::uint32_t)i * (std::uint32_t)stride +
+                                (std::uint32_t)cellOff;
         std::uint32_t v = 0;
         if (!SafeRead32(p, &v)) continue;
         if (v == 0xFFFFFFFFu) continue;
@@ -1055,12 +810,19 @@ static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapP
     }
     pick.base = base;
     pick.off = off;
+    pick.stride = stride;
+    pick.cellOff = cellOff;
     pick.valid = (int)tmp.size();
     pick.uniq = (int)cnt.size();
     pick.dup = pick.valid - pick.uniq;
     pick.score = pick.uniq * 10 - pick.dup * 5;
     if (pick.uniq > 0) out.swap(tmp);
     return pick.uniq > 0;
+}
+
+// 旧签名保留：用 ini 里的全局 stride / cell_off
+static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapPick& pick) {
+    return ScanMapAtV(base, off, g_cfg.crateStride, g_cfg.crateCellOff, out, pick);
 }
 
 static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
@@ -1082,17 +844,31 @@ static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
         base = ptr;
     }
 
-    // 候选偏移：ini 的 crate_offs 优先，为空则退回单值 crate_off
-    std::vector<int> offs = g_cfg.crateOffCands;
-    if (offs.empty()) offs.push_back(g_cfg.crateOff);
+    // v0.9.5：候选改成一整组 (偏移, 步长, 格内偏移)。
+    // 只换偏移、不动 stride/cell，正是之前一直读不到箱子的直接原因 ——
+    // 实机数据显示 0x15C 与 0x170 相差 0x14，格坐标落在槽内 +0x08（0082008A → x=130,y=138）。
+    std::vector<int> cOff, cStride, cCell;
+    if (!g_cfg.comboOff.empty()) {
+        cOff = g_cfg.comboOff;
+        cStride = g_cfg.comboStride;
+        cCell = g_cfg.comboCell;
+    } else {
+        std::vector<int> offs = g_cfg.crateOffCands;
+        if (offs.empty()) offs.push_back(g_cfg.crateOff);
+        for (std::size_t i = 0; i < offs.size(); ++i) {
+            cOff.push_back(offs[i]);
+            cStride.push_back(g_cfg.crateStride);
+            cCell.push_back(g_cfg.crateCellOff);
+        }
+    }
 
     // 稳态快速路：已确认的组合先单读一次（每 tick 只读 crate_slots 个槽）
     static std::uint32_t s_bestBase = 0;
-    static int s_bestOff = 0;
-    if (s_bestBase && s_bestOff) {
+    static int s_bestOff = 0, s_bestStride = 0, s_bestCell = 0;
+    if (s_bestBase && s_bestOff && s_bestStride) {
         MapPick p;
         std::vector<Crate> t;
-        if (ScanMapAt(s_bestBase, s_bestOff, t, p)) {
+        if (ScanMapAtV(s_bestBase, s_bestOff, s_bestStride, s_bestCell, t, p)) {
             out.swap(t);
             reason = "MapClass 槽位(缓存)";
             return true;
@@ -1101,18 +877,20 @@ static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
         s_bestOff = 0;
     }
 
-    // 全量打分：遍历候选偏移，选 去重数最多、重复最少 的那组
+    // 全量打分：逐组试，选「去重数最多、重复最少」的那组
     MapPick best;
     std::vector<Crate> bestOut;
     std::string table;
-    for (size_t oi = 0; oi < offs.size(); ++oi) {
+    for (std::size_t gi = 0; gi < cOff.size(); ++gi) {
         MapPick p;
         std::vector<Crate> t;
-        ScanMapAt(base, offs[oi], t, p);
-        char line[128];
-        std::snprintf(line, sizeof(line), "0x%X 有效%d/去重%d/重复%d",
-                      (unsigned)offs[oi], p.valid, p.uniq, p.dup);
-        if (!table.empty()) table += " ";
+        const int st = (gi < cStride.size()) ? cStride[gi] : g_cfg.crateStride;
+        const int ce = (gi < cCell.size()) ? cCell[gi] : g_cfg.crateCellOff;
+        ScanMapAtV(base, cOff[gi], st, ce, t, p);
+        char line[160];
+        std::snprintf(line, sizeof(line), "0x%X/%d/+%d 有效%d 去重%d 重复%d",
+                      (unsigned)cOff[gi], st, ce, p.valid, p.uniq, p.dup);
+        if (!table.empty()) table += " | ";
         table += line;
         if (p.score > best.score) {
             best = p;
@@ -1121,9 +899,18 @@ static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
     }
 
     if (best.score <= 0) {
-        reason = "MapClass 槽位全空（候选偏移都不像箱子表）";
+        char rb[600];
+        std::snprintf(rb, sizeof(rb), "MapClass 槽位全空（试了 %d 组：%s）",
+                      (int)cOff.size(), table.c_str());
+        reason = rb;
         return false;
     }
+
+    // v0.9.5：缓存整组三元组，下一拍直接走快路
+    s_bestBase = best.base;
+    s_bestOff = best.off;
+    s_bestStride = best.stride;
+    s_bestCell = best.cellOff;
 
     // v0.6.0（建议 2）：随机数据也可能凑出「有效格」，所以要求连续两拍结果一致才缓存。
     static std::uint32_t s_pendBase = 0;
@@ -1824,26 +1611,33 @@ static void StepIfDue() {
 
 typedef bool(__thiscall* UpdateEnterFn)(void* self);
 
+// v0.9.6：Syringe 那条 hook 必须用「原地址」常量。
+// 它装在 0x004D9427，返回必须回到 0x004D942C，补调必须是 0x0070D8F0。
+// 一旦被 reloc 平移成 0x024AFAE5 / 0x02683FA9，跳过去就是另一段代码 ——
+// v0.9.4 实机「坦克进入载具时游戏崩溃」的根因就在这里。
+static const std::uint32_t kResumeSyringe = 0x004D942C;
+static const std::uint32_t kVanillaSyringe = 0x0070D8F0;
+
 EXPORT_FUNC(AutoCrate_Tick) {
     const std::uintptr_t self = (std::uintptr_t)R->ESI();
 
     // 嵌套（例如 MoveTo 反过来又触发 Mission_Enter）：只补调，不做自己的事
     if (InterlockedExchange(&g_inHook, 1) != 0) {
         bool retNested = false;
-        if (g_vanillaCall && self)
-            retNested = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
+        if (self)
+            retNested = ((UpdateEnterFn)(std::uintptr_t)kVanillaSyringe)((void*)self);
         R->EAX((std::uint32_t)retNested);
-        return (DWORD)g_resumeAddr;
+        return (DWORD)kResumeSyringe;
     }
 
     BeatOnce(&g_kick, "hb: AutoCrate_Tick 首次被调用（0x004D9427）");
 
     EnsureInit();
 
-    // 原样补调被 jmp 覆盖掉的那条 call
+    // 原样补调被 jmp 覆盖掉的那条 call —— 用原地址，不随 rebase 变
     bool ret = false;
-    if (g_vanillaCall && self)
-        ret = ((UpdateEnterFn)(std::uintptr_t)g_vanillaCall)((void*)self);
+    if (self)
+        ret = ((UpdateEnterFn)(std::uintptr_t)kVanillaSyringe)((void*)self);
     R->EAX((std::uint32_t)ret);
 
     // v0.8.0：记下这次拿到的是哪个单位。
@@ -1857,7 +1651,7 @@ EXPORT_FUNC(AutoCrate_Tick) {
     StepIfDue();
 
     InterlockedExchange(&g_inHook, 0);
-    return (DWORD)g_resumeAddr;
+    return (DWORD)kResumeSyringe;
 }
 
 // v0.9.4 起：g_hookTarget 已进一步前移到 g_hookAdapted 旁（StepIfDue 的心跳要读它，
@@ -2050,7 +1844,7 @@ static void __declspec(naked) HookEntry() {
         add  esp, 4
         popad
         mov  eax, dword ptr [g_retEax]
-        push 4D942Ch
+        push dword ptr [g_resumeAddr]
         ret
     }
 }
@@ -2301,7 +2095,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.4 已进入 gamemd.exe 进程（自己装 hook；每 10 秒报 hook 存活与调用次数）");
+    RawLog("load: AutoCrateHook v0.9.6 已进入 gamemd.exe 进程（Syringe 路径用原址常量，自装 hook 用平移地址）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
