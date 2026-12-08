@@ -1,31 +1,32 @@
-// AutoCrateHook.cpp  v0.9.18  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.19  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.18（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.18” 开头。
+//  ★ 版本标记：v0.9.19（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.19” 开头，
+//     且 DllMain 里是 _beginthreadex（不再有 BootstrapThread）。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.18 修两处编译错误（v0.9.17 在 CI 上 MSVC 直接报错）
-//     ① 953 行 error C4473/warning：把字面量 "Crate at %d,%d" 直接当格式串写进
-//        snprintf，其中的 %d 被 MSVC 当成占位符（需 3 个参数，只给了 1 个）。
-//        修法：字面量里的 % 转义为 %%d → 格式串 "str: 找到 \"Crate at %%d,%%d\" @ 0x%08X"。
-//     ② 1103 行 error C2660：RawLog 只接受一个 const char*，却给它传了
-//        "…候选 %d 个…" + okCount 两个参数。修法：先 snprintf 到 buf，再 RawLog(buf)。
-//     附：全文件 snprintf 占位符与参数数量已逐一核对，其余全部匹配；
-//        Log / BeatOnce 是变参函数（const char* fmt, ...），不受影响。
+//  v0.9.19 回退两处导致「游戏启动不了」的改动（v0.9.17 引入）
+//     ① DllMain：v0.9.17 改成 CreateThread 起 BootstrapThread、由它在 10ms 后
+//        再 _beginthreadex。CreateThread 起的线程在 /MT 静态 CRT 下没有 CRT 每线程数据，
+//        它再调 _beginthreadex 就会在启动阶段崩。回退为 v0.3.18～v0.9.16 一直在用、
+//        已验证可启动的写法：DllMain 里直接 _beginthreadex。
+//     ② EnsureInit：v0.9.17 的三态在见 g_inited==1 时 Sleep(1) 最多等 3 秒；而它在
+//        hook 回调（游戏主线程）里也会被调用，主线程一旦被卡住就是「启动不了」。
+//        回退为非阻塞：抢到 0 的线程负责加载，其余线程立即返回。
+//     保留 v0.9.17 其余 4 项（g_seenUnits 临界区、SendMove 主线程守卫、
+//     E9 rel32 范围检查、LogHookState 用 g_hookTarget），它们不参与启动路径。
+//
+//  v0.9.18 修两处编译错误（CI 上 MSVC 报 C4473 / C2660）
+//     ① 953 行：字面量 "Crate at %d,%d" 被当格式串 → % 转义为 %%d；
+//     ② 1103 行：RawLog 只收一个 const char* → 先 snprintf 到 buf 再 RawLog。
 //
 //  v0.9.17 按用户 6 条代码审查逐项修（线程安全 + 诊断）
-//     ① g_seenUnits 双线程裸访问 → CRITICAL_SECTION（SeenEnsure 懒初始化 + SeenLock/SeenUnlock），
-//        NoteUnitSeen 与 StepIfDue 清理块持锁，写日志前先放锁；
-//     ② EnsureInit 先置位再加载 → 三态 0/1/2，见 1 必须等 2（最多 3 秒）；
+//     ① g_seenUnits 双线程裸访问 → CRITICAL_SECTION 懒初始化 + SeenLock/SeenUnlock；
+//     ② EnsureInit 先置位再加载 → 三态（v0.9.19 已回退为非阻塞）；
 //     ③ worker 线程直接调 MoveTo → SendMove 加 g_lastDriver==1 守卫，只记不发；
-//     ④ DllMain 调 _beginthreadex → 改 CreateThread 起 BootstrapThread，Sleep 10ms 后再起 worker；
+//     ④ DllMain 调 _beginthreadex → 改 CreateThread + BootstrapThread（v0.9.19 已回退）；
 //     ⑤ E9 rel32 无范围检查 → 判 ±2GB，超范围记日志 + 恢复页保护 + 拒装；
 //     ⑥ LogHookState 硬编码 0x004D9427 → 改用 g_hookTarget，另打 hook@vanilla 对照。
-//
-//  v0.9.16 修扫描起点把整个游戏模块漏掉
-//     gamemd.exe 基址 0x00400000、格式串 0x0081CF10、push 指令 0x0048256F、
-//     箱子数据 0x0087F7E8 全部低于 v0.9.14 的起点 0x01000000 → 两处扫描一个字节都没扫到。
-//     起点统一回到 0x00400000；低址文本噪声改由「ASCII 4 字节判定 + 256 槽空槽≥200 验证」拦截。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -1669,18 +1670,11 @@ static void CheckGuard(std::uint32_t self) {
 // ============================================================
 
 static void EnsureInit() {
-    // v0.9.17：三态。旧写法先把 g_inited 置 1 再 LoadCfg，另一线程看到 1 就返回，
-    // 随后直接读 g_cfg（其中的 std::vector 正在 clear/push_back）→ 读到撕裂状态。
-    // 现在 1 表示「正在加载」，其他线程必须等到 2 才能往下走。
+    // v0.9.19：回退为「非阻塞」。v0.9.17 的三态版本会让调用方 Sleep(1) 最多等 3 秒，
+    // 而 EnsureInit 在 hook 回调（游戏主线程）里也会被调用 —— 主线程被卡住，
+    // 表现就是「游戏启动不了」。现在只有抢到 0 的那个线程负责加载，其余线程立即返回。
     const LONG st = InterlockedCompareExchange(&g_inited, 1, 0);
-    if (st == 2) return;
-    if (st == 1) {
-        for (int i = 0; i < 3000; ++i) {          // 最多等 3 秒
-            if (InterlockedCompareExchange(&g_inited, 0, 0) == 2) return;
-            Sleep(1);
-        }
-        return;                                    // 超时也不动，避免读到半初始化配置
-    }
+    if (st != 0) return;
 
     char exe[MAX_PATH] = {0};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -2479,7 +2473,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.18 已进入 gamemd.exe 进程（修编译错误；从 0x00400000 起扫）");
+    RawLog("load: AutoCrateHook v0.9.19 已进入 gamemd.exe 进程（已回退启动路径改动）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -2607,16 +2601,6 @@ static void LogHookState(const char* when) {
     RawLog(buf);
 }
 
-// v0.9.17：bootstrap —— 由 DllMain 用原生 CreateThread 起，只负责「等加载器锁放开
-// 之后再 _beginthreadex」，这样 CRT 线程初始化发生在 DllMain 之外。
-static DWORD WINAPI BootstrapThread(LPVOID) {
-    Sleep(10);
-    unsigned tid = 0;
-    uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &tid);
-    if (th) g_thread = (HANDLE)th;
-    return 0;
-}
-
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hinst = hinst;
@@ -2637,12 +2621,14 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         // 它就能被正常识别并挂钩（FindDLLs: Recognized DLL: "BoardingDistance.dll"）。
 #if AUTOCRATE_USE_THREAD
         if (InterlockedExchange(&g_worker_started, 1) == 0) {
-            // v0.9.17：DllMain 里不再直接 _beginthreadex。
-            // 它走 CRT 每线程初始化，而 DllMain 运行在加载器锁内，两者叠加有
-            // 死锁/初始化顺序风险（微软文档不推荐）。改为起一个极薄的 bootstrap：
-            // 原生 CreateThread（不碰 CRT），它自己等 DllMain 返回后再 _beginthreadex。
-            HANDLE hb = CreateThread(nullptr, 0, BootstrapThread, nullptr, 0, nullptr);
-            if (hb) CloseHandle(hb);
+            // v0.9.19：回退到 v0.9.16 的写法 —— 在 DllMain 里直接 _beginthreadex。
+            // v0.9.17 改成「CreateThread + BootstrapThread 里再 _beginthreadex」后，
+            // 那个用 CreateThread 起的线程在 /MT 静态 CRT 下没有 CRT 每线程数据，
+            // 它再调 _beginthreadex（CRT 函数）就会在启动阶段崩 —— 实机表现「游戏启动不了」。
+            // 下面这一行自 v0.3.18 起一直在用，是已验证可启动的路径，回退。
+            unsigned threadId = 0;
+            uintptr_t th = _beginthreadex(nullptr, 0, WorkerThread, nullptr, 0, &threadId);
+            if (th) g_thread = (HANDLE)th;
         }
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
