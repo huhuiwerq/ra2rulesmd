@@ -1,4 +1,4 @@
-# CMakeLists.txt  v0.6.2  —  红警2 自动捡宝箱 · Syringe 注入版构建脚本
+# CMakeLists.txt  v0.9.19  —  红警2 自动捡宝箱 · Syringe 注入版构建脚本
 # ============================================================
 #  CMakeLists.txt — 红警2 自动捡宝箱 · Syringe 注入版
 #
