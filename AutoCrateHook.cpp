@@ -1,36 +1,42 @@
-// AutoCrateHook.cpp  v0.9.20  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.24  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.20（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.20” 开头，
-//     且日志出现 `scan: 第 1 轮扫描（第 2 拍，约 20 秒）`。
+//  ★ 版本标记：v0.9.24（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.24” 开头，
+//     且日志出现 `obj: stride=0x.. base=0x........ → [map] map_obj=...` 行。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.20 首轮扫描提前到第 2 拍（实测 v0.9.19 拿不到箱表线索）
-//     v0.9.19 实机日志（20:36:29 起，11 拍约 110 秒）显示：load/pin/thread 全部正常、
-//     游戏能启动，但 scan:/str:/xref: 一行都没有 —— 因为首轮扫描定在第 20 拍（200 秒），
-//     日志没跑到那时。改为第 2 拍先扫一次（约 20 秒出结果），不合格再 20/40/60 拍重试。
-//     早期扫描即使撞上主菜单，也只会得到「无合格候选」，不会污染结论
-//     （低址文本噪声已由 ASCII 4 字节判定 + 256 槽空槽≥200 验证挡住）。
+//  v0.9.24 由命中地址反推对象数组 base / stride（CE 断点给出实证）
+//     用户 CE 断点实测（2026-12-08 23:11，命中 0x0048246F）：
+//         ESI = 0x1C36DEB0（箱子对象），EAX=0x89=137(Y)，ECX=0x5D=93(X)
+//         0x00482465  0F BF 46 26  movsx eax, word [esi+26]   ; Y
+//         0x00482469  0F BF 4E 24  movsx ecx, word [esi+24]   ; X
+//         0x0048246F  68 D0CF8100  push 0081CFD0  ("Crate at %d,%d contains money")
+//     注意 +82465（money，eax/ecx）与 +82565（explosives，ecx/edx）是两个分支，
+//     对 +8256F 下断点没反应是因为地图上刷的不是爆箱 —— 每类箱子各有自己的输出分支，
+//     但都读 [esi+24]/[esi+26]，字段偏移一致。
+//     关键推论：X@+0x24、Y@+0x26 各一个 WORD，连写正好是一个 DWORD（低16=X、高16=Y），
+//     与 ScanRegionsForHits 记录的「格坐标 DWORD」是同一字段 → 命中地址 -0x24 = 对象起始。
+//     本版新增 AnalyzeCrateObjectArray：把所有命中地址减 0x24、排序、统计相邻差值，
+//     取频次最高的三个 stride，各求最长等差链（≥3 个），输出
+//     `[map] map_obj / crate_stride / crate_off=0x24 / crate_cell_off=0` 与首几个坐标。
 //
-//  v0.9.19 回退两处导致「游戏启动不了」的改动（v0.9.17 引入）
-//     ① DllMain 从「CreateThread + BootstrapThread 里 _beginthreadex」回退为
-//        DllMain 里直接 _beginthreadex（CreateThread 起的线程在 /MT 下无 CRT 每线程数据，
-//        再调 CRT 函数就崩）；
-//     ② EnsureInit 从「三态 Sleep 等待」回退为非阻塞（hook 回调在主线程，
-//        等待会把游戏卡住）。v0.9.17 其余 4 项保留。
+//  v0.9.23 扩大 dump 并自动定位函数入口
+//     命中点前后 dump 1024 字节（code-a~d + code-hit）；FindFnPrologue 往前 2048 字节
+//     找 55 8B EC / 83 EC / 81 EC 序言，定位入口后 dump code-fn。
 //
-//  v0.9.18 修两处编译错误（CI 上 MSVC 报 C4473 / C2660）
-//     ① 953 行：字面量 "Crate at %d,%d" 被当格式串 → % 转义为 %%d；
-//     ② 1103 行：RawLog 只收一个 const char* → 先 snprintf 到 buf 再 RawLog。
+//  v0.9.22 改用「搜代码字节」定位箱子遍历函数
+//     0x00482565 = 0F BF 4E 26、0x00482569 = 0F BF 56 24 → 直接搜这 8 字节；
+//     并修掉字符串模式含 NUL 的错（真实串是 "...contains explosives"，第 15 字节是空格）。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
 //
-//  实机已知（v0.9.19 日志，2026-12-08 20:36）：
-//     gameenmd.exe base=0x00400000，SizeOfImage=0x57000，DllChar=0x8100（无 DYNAMIC_BASE）
-//     .text 0x1000/0x2CB13，.rdata 0x2E000，.data 0x3F000，.rsrc 0x41000，壳节 0x52000
-//     0x0087F7E8（社区 map_obj）State=RESERVE、RVA 0x47F7E8 不在任何节 → 该 exe 上无效
-//     0x004D9427 处为 00 B6 69 01 00（非原版 E8 C4 44 23 00）；reloc 命中 0x0249FAE0
+//  实机已知（2026-12-08 日志 + CE 截图/断点）：
+//     gamemd.exe base=0x00400000；箱子对象字段 X@+0x24(Y@+0x26)，各 WORD
+//     断点样本：ESI=0x1C36DEB0 → 格 (93,137)
+//     字符串族 0x0081CF8C 起 10 个变体（napalm/explosives/money/unit/reveal/shroud/tiberium/gas…）
+//     坐标换算「格×256+128」已由 0x004824FD~0x0048250D 印证，与 SendMove 实现一致
+//     社区偏移 0x0087F7E8 在该 exe 上 State=RESERVE、RVA 0x47F7E8 不在任何节 → 无效
 //     .inj 的 4D9427=AutoCrate_Tick,5 仍注释 → Syringe 回调 0 次，全靠工作线程驱动
 #ifndef AUTOCRATE_USE_THREAD
 #  define AUTOCRATE_USE_THREAD 1
@@ -858,7 +864,7 @@ static bool ScanMapAt(std::uint32_t base, int off, std::vector<Crate>& out, MapP
 //       ③ 取支持数最高的几个 base，读 32 个槽把示例坐标打出来，供人工对照游戏里的箱子。
 // 扫描函数只用 POD（可包 __try），聚类函数用 vector —— 避免 C2712。
 // ============================================================
-static std::uint32_t g_hitPos[4096];
+static std::uint32_t g_hitPos[16384];   // v0.9.21：4096 太少，三轮都满额
 static int g_hitN = 0;
 
 // v0.9.14：一个 DWORD 的 4 个字节全在可打印 ASCII 范围内 → 大概率是文本片段。
@@ -932,13 +938,41 @@ static int FindByteSeq(const char* pat, int patLen, std::uint32_t* out, int outM
     return found;
 }
 
+// v0.9.21：按 16 字节一行 dump 内存。反查命中点若自动解析不出 movsx，
+// 就靠这段原始字节人工读出指令与 disp（实机 xref @ 0x0246F714 就属于这种情况）。
+static void DumpHex(const char* tag, std::uint32_t addr, int want) {
+    if (want <= 0) return;
+    if (want > 256) want = 256;
+    unsigned char m[256];
+    SIZE_T got = 0;
+    char b[280];
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)addr, m,
+                           (SIZE_T)want, &got) || got == 0) {
+        std::snprintf(b, sizeof(b), "%s: 0x%08X 读取失败", tag, (unsigned)addr);
+        RawLog(b);
+        return;
+    }
+    for (int off = 0; off < (int)got; off += 16) {
+        int n = std::snprintf(b, sizeof(b), "%s: 0x%08X |", tag,
+                              (unsigned)(addr + (std::uint32_t)off));
+        for (int i = 0; i < 16 && off + i < (int)got; ++i) {
+            n += std::snprintf(b + n, sizeof(b) - (size_t)n, " %02X", m[off + i]);
+        }
+        RawLog(b);
+    }
+}
+
 static void XrefCrateFormatString() {
     static bool s_done = false;
     if (s_done) return;
     s_done = true;
 
     static const char kFmt[] = "Crate at %d,%d";
-    const int kLen = (int)(sizeof(kFmt) - 1) + 1;   // 含结尾 NUL
+    // v0.9.22：不再要求结尾 NUL。实机 CE 截图显示真实字符串是
+    //   "Crate at %d,%d contains explosives"（0x0081CFAC 起）
+    // 第 15 字节是空格而不是 0，旧写法（含 NUL 的 16 字节模式）根本匹配不到，
+    // 只命中了 0x7B1E3C10 那份恰好以 NUL 结尾的独立副本 —— 那里没有 movsx 上下文。
+    const int kLen = (int)(sizeof(kFmt) - 1);       // 14 字节，纯前缀
     std::uint32_t strHit[4] = {0, 0, 0, 0};
     char b[300];
 
@@ -966,25 +1000,49 @@ static void XrefCrateFormatString() {
                           (unsigned)xh[k], (unsigned)strHit[i]);
             RawLog(b);
 
-            unsigned char code[96];
+            // v0.9.21：实机日志（21:54:30）显示 xref 命中 0x0246F714，但回溯 96 字节
+            // 解析不出 movsx —— 那段可能用的是 66 8B（mov word）或带 SIB 的寻址，
+            // 也可能命中的字节序列根本不是指令。先把原始字节 dump 出来，
+            // 自动解析失败时也能人工读出 disp。
+            const std::uint32_t back = (xh[k] > 256u) ? (xh[k] - 256u) : 0u;
+            DumpHex("xref-code", back, 256);
+            DumpHex("xref-push", xh[k], 32);
+
+            unsigned char code[256];
             SIZE_T got = 0;
-            const std::uint32_t back = (xh[k] > 96u) ? (xh[k] - 96u) : 0u;
-            if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)back, code, 96, &got) && got == 96) {
-                for (int q = 0; q + 5 < 96; ++q) {
-                    if (code[q] != 0x0F) continue;
-                    if (code[q + 1] != 0xBF && code[q + 1] != 0xB7) continue;   // movsx / movzx
-                    const unsigned char modrm = code[q + 2];
+            if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)back, code, 256, &got) && got >= 32) {
+                const int cn = (int)got;
+                for (int q = 0; q + 9 < cn; ++q) {
+                    int pl = 0;
+                    const char* kind = 0;
+                    if (code[q] == 0x0F && (code[q + 1] == 0xBF || code[q + 1] == 0xB7)) {
+                        pl = 2; kind = (code[q + 1] == 0xBF) ? "movsx word" : "movzx word";
+                    } else if (code[q] == 0x66 && (code[q + 1] == 0x8B || code[q + 1] == 0x89)) {
+                        pl = 2; kind = "mov word";
+                    } else if (code[q] == 0x8B || code[q] == 0x89) {
+                        pl = 1; kind = "mov dword";
+                    }
+                    if (pl == 0) continue;
+                    const unsigned char modrm = code[q + pl];
                     const int mod = (modrm >> 6), rm = (modrm & 7);
-                    if (rm == 4) continue;                                      // 带 SIB，跳过
-                    if (!(mod == 1 || mod == 2 || (mod == 0 && rm == 5))) continue;
+                    int doff = q + pl + 1;
+                    if (rm == 4) {                       // 带 SIB
+                        ++doff;
+                        if (mod == 0) continue;          // [reg*scale] 无 disp
+                    }
+                    int dlen = 0;
+                    if (mod == 1) dlen = 1;
+                    else if (mod == 2) dlen = 4;
+                    else if (mod == 0 && rm == 5) dlen = 4;
+                    else continue;
+                    if (doff + dlen > cn) continue;
                     std::int32_t disp = 0;
-                    if (mod == 1) disp = (std::int8_t)code[q + 3];
-                    else std::memcpy(&disp, code + q + 3, 4);
-                    if (disp < 0 || disp > 0x400) continue;
+                    if (dlen == 1) disp = (std::int8_t)code[doff];
+                    else std::memcpy(&disp, code + doff, 4);
+                    if (disp < 0 || disp > 0x800) continue;
                     std::snprintf(b, sizeof(b),
-                                  "xref: 附近 %s word [reg+0x%X]（指令 @ 0x%08X）→ 该 disp 就是槽内偏移",
-                                  (code[q + 1] == 0xBF) ? "movsx" : "movzx",
-                                  (unsigned)disp, (unsigned)(back + (std::uint32_t)q));
+                                  "xref: 附近 %s [reg+0x%X]（指令 @ 0x%08X）→ 该 disp 可能是槽内偏移",
+                                  kind, (unsigned)disp, (unsigned)(back + (std::uint32_t)q));
                     RawLog(b);
                 }
             }
@@ -1005,7 +1063,7 @@ static void ScanRegionsForHits() {
     // .text/.rdata/.data（0x00401000 起）和 0x0087F7E8 附近的箱子数据全部漏掉。
     // 低地址噪声（0x0004xxxx 的 PE 头文本）改由「ASCII 文本过滤 + 256 槽结构验证」解决。
     std::uintptr_t addr = 0x00400000;
-    while (addr < 0x7FFF0000 && g_hitN < 4096) {
+    while (addr < 0x7FFF0000 && g_hitN < 16384) {
         if (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
         const std::uintptr_t rb = (std::uintptr_t)mbi.BaseAddress;
         const std::uintptr_t rs = (std::uintptr_t)mbi.RegionSize;
@@ -1018,7 +1076,7 @@ static void ScanRegionsForHits() {
             const std::uint32_t* q = (const std::uint32_t*)rb;
             const std::uintptr_t n = rs / 4;
             __try {
-                for (std::uintptr_t i = 0; i < n && g_hitN < 4096; ++i) {
+                for (std::uintptr_t i = 0; i < n && g_hitN < 16384; ++i) {
                     const std::uint32_t v = q[i];
                     const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
                     if (x > 0 && x < g_mapW && y > 0 && y < g_mapH && !LooksLikeAsciiText(v))
@@ -1034,9 +1092,184 @@ static void ScanRegionsForHits() {
     }
 }
 
+// ============================================================
+// v0.9.22：直接搜「箱子遍历代码」的特征字节，绕开字符串定位。
+// 依据用户 CE 截图（2026-12-08 22:51，0x00482559 起）：
+//    0F BF 4E 26   movsx ecx, word ptr [esi+26h]   ; Y
+//    0F BF 56 24   movsx edx, word ptr [esi+24h]   ; X
+//    51 / 52 / 68 ACCF8100                          ; push ecx / push edx / push 0081CFAC
+// 这 8 个字节（含两条 movsx）在整个进程里几乎不可能出现第二处，比搜字符串可靠：
+// 字符串有 10 个变体（napalm/explosives/money/…），且都以空格续写，不以 NUL 收尾。
+// 命中后把前后 512 字节 dump 出来 —— 循环头（mov esi, ... / add esi, imm）就在其中，
+// 那是槽基址与 stride 的唯一来源。
+// ============================================================
+// v0.9.23：从命中点往前找函数序言（push ebp; mov ebp,esp / sub esp,imm）。
+// CE 截图（0x004824F2 起）显示命中点位于函数中段，esi 是函数入口传进来的对象指针，
+// 要拿「箱子对象从哪来」必须回到函数开头看参数与 esi 的来源。
+static std::uint32_t FindFnPrologue(std::uint32_t from, int back) {
+    if (back <= 0 || back > 2048) back = 2048;
+    const std::uint32_t start = (from > (std::uint32_t)back) ? (from - (std::uint32_t)back) : 0u;
+    static unsigned char buf[2048];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)start, buf,
+                           (SIZE_T)back, &got) || got < 8) {
+        return 0;
+    }
+    for (int i = (int)got - 3; i >= 0; --i) {
+        if (buf[i] == 0x55 && buf[i + 1] == 0x8B && buf[i + 2] == 0xEC) {
+            return start + (std::uint32_t)i;              // push ebp; mov ebp,esp
+        }
+        if (buf[i] == 0x83 && buf[i + 1] == 0xEC) {
+            return start + (std::uint32_t)i;              // sub esp,imm8
+        }
+        if (buf[i] == 0x81 && buf[i + 1] == 0xEC) {
+            return start + (std::uint32_t)i;              // sub esp,imm32
+        }
+    }
+    return 0;
+}
+
+static void ScanCrateCodePatterns() {
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    static const char kPat[] = {
+        (char)0x0F, (char)0xBF, (char)0x4E, (char)0x26,
+        (char)0x0F, (char)0xBF, (char)0x56, (char)0x24
+    };
+    std::uint32_t h[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    char b[300];
+    const int n = FindByteSeq(kPat, 8, h, 8);
+    if (n == 0) {
+        RawLog("code: 没搜到 movsx ecx,[esi+26]+movsx edx,[esi+24] 这 8 字节 —— "
+               "偏移可能与 CE 截图不同，改用字符串反查结果");
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        std::snprintf(b, sizeof(b),
+                      "code: 命中 @ 0x%08X（movsx ecx,[esi+26] / movsx edx,[esi+24]）", (unsigned)h[i]);
+        RawLog(b);
+        // v0.9.23：命中点前后的覆盖范围扩到 1024 字节，并定位函数序言 ——
+        // CE 截图证明命中点（0x00482565）在函数中段，真正的入口在 0x004824F2 之上，
+        // 「箱子对象从哪来」只可能在入口附近（esi/参数初始化）看到。
+        const std::uint32_t back = (h[i] > 1024u) ? (h[i] - 1024u) : 0u;
+        DumpHex("code-a", back, 256);
+        DumpHex("code-b", back + 256u, 256);
+        DumpHex("code-c", back + 512u, 256);
+        DumpHex("code-d", back + 768u, 256);
+        DumpHex("code-hit", h[i], 64);
+        const std::uint32_t fn = FindFnPrologue(h[i], 2048);
+        if (fn) {
+            std::snprintf(b, sizeof(b),
+                          "code: 函数入口约 0x%08X（命中点往前 %d 字节内最近的序言）",
+                          (unsigned)fn, (int)(h[i] - fn));
+            RawLog(b);
+            DumpHex("code-fn", fn, 256);
+        } else {
+            RawLog("code: 往前 2048 字节没找到函数序言，入口可能更远；"
+                   "请在 CE 里从命中点往上翻到函数开头截图");
+        }
+    }
+    RawLog("code: 在 code-a/code-b 里找槽基址与 stride —— "
+           "8B F0=mov esi,eax / 8B 35 xx=mov esi,[abs] / 8D 34 ..=lea esi,[..] / "
+           "83 C6 xx=add esi,imm / 8B 34 8D xx=mov esi,[ecx*4+abs]");
+}
+
+// ============================================================
+// v0.9.24：由「格坐标命中地址」反推箱子对象数组的 base 与 stride。
+// 依据用户 CE 断点实测（2026-12-08 23:11）：
+//     ESI = 0x1C36DEB0（箱子对象），EAX=0x89=137(Y)，ECX=0x5D=93(X)
+//     0x00482465  0F BF 46 26  movsx eax, word [esi+26]   ; Y
+//     0x00482469  0F BF 4E 24  movsx ecx, word [esi+24]   ; X
+// 说明 X@+0x24、Y@+0x26 各一个 WORD，两者连写正好是一个 DWORD（低16=X、高16=Y）——
+// 与 ScanRegionsForHits 记录的「格坐标 DWORD」是同一个字段。
+// 因此：命中地址 - 0x24 = 对象起始地址；一批对象之间应当等差，那个差值就是 stride。
+// ============================================================
+static void AnalyzeCrateObjectArray() {
+    if (g_hitN < 3) {
+        RawLog("obj: 格坐标命中太少（<3），无法反推对象数组");
+        return;
+    }
+
+    static std::uint32_t obj[16384];
+    int n = 0;
+    for (int i = 0; i < g_hitN && n < 16384; ++i) {
+        if (g_hitPos[i] >= 0x24u) obj[n++] = g_hitPos[i] - 0x24u;
+    }
+    if (n < 3) {
+        RawLog("obj: 去掉 0x24 后候选对象不足（<3）");
+        return;
+    }
+    std::sort(obj, obj + n);
+
+    std::map<std::uint32_t, int> diffs;
+    for (int i = 1; i < n; ++i) {
+        const std::uint32_t d = obj[i] - obj[i - 1];
+        if (d >= 0x28u && d <= 0x400u) ++diffs[d];      // 对象至少含 +0x28 的字段
+    }
+    if (diffs.empty()) {
+        RawLog("obj: 候选地址间没有 0x28~0x400 的等差，可能不是紧凑对象数组");
+        return;
+    }
+
+    std::vector<std::pair<int, std::uint32_t> > top;
+    for (std::map<std::uint32_t, int>::iterator it = diffs.begin(); it != diffs.end(); ++it) {
+        top.push_back(std::make_pair(it->second, it->first));
+    }
+    std::sort(top.begin(), top.end());
+
+    char b[400];
+    int shown = 0;
+    for (int k = (int)top.size() - 1; k >= 0 && shown < 3; --k) {
+        const std::uint32_t sd = top[(std::size_t)k].second;
+        const int cnt = top[(std::size_t)k].first;
+
+        int bestLen = 0;
+        std::uint32_t bestStart = 0;
+        int i = 0;
+        while (i < n) {
+            int len = 1, j = i;
+            while (j + 1 < n && obj[j + 1] - obj[j] == sd) { ++len; ++j; }
+            if (len > bestLen) { bestLen = len; bestStart = obj[i]; }
+            i = j + 1;
+        }
+        if (bestLen < 3) continue;                       // 至少 3 个连续才像数组
+
+        std::snprintf(b, sizeof(b),
+                      "obj: stride=0x%X 等差对=%d 最长链=%d base=0x%08X "
+                      "→ [map] map_obj=0x%08X crate_stride=0x%X crate_off=0x24 crate_cell_off=0",
+                      (unsigned)sd, cnt, bestLen, (unsigned)bestStart,
+                      (unsigned)bestStart, (unsigned)sd);
+        RawLog(b);
+
+        char ex[220];
+        ex[0] = '\0';
+        int eo = 0, sn2 = 0;
+        for (int q = 0; q < bestLen && sn2 < 4; ++q) {
+            std::uint32_t v = 0;
+            SIZE_T g = 0;
+            const std::uint32_t a = bestStart + (std::uint32_t)q * sd + 0x24u;
+            if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(std::uintptr_t)a, &v, 4, &g) || g != 4) break;
+            const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
+            eo += std::snprintf(ex + eo, sizeof(ex) - (size_t)eo, "(%d,%d) ", x, y);
+            ++sn2;
+        }
+        std::snprintf(b, sizeof(b), "obj: base 起前 %d 个候选坐标 %s", sn2, ex);
+        RawLog(b);
+        ++shown;
+    }
+    if (shown == 0) {
+        RawLog("obj: 没有找到 3 个以上等差的候选对象；请在 CE 里看断点时的 ESI 附近"
+               "（如 ESI-0x100 ~ ESI+0x100）是否还有同类对象，并记下它到下一个的间隔");
+    }
+}
+
 static int LogCrateCandidates() {
-    XrefCrateFormatString();   // v0.9.15：先走字符串反查（只跑一次）
+    XrefCrateFormatString();   // v0.9.15：字符串反查（只跑一次，v0.9.22 已去掉 NUL 要求）
+    ScanCrateCodePatterns();   // v0.9.22：直接搜箱子遍历代码的 8 字节特征（主力方案）
     ScanRegionsForHits();
+    AnalyzeCrateObjectArray();   // v0.9.24：命中地址 -0x24 反推对象数组 base/stride
     int okCount = 0;
     char buf[420];
     std::snprintf(buf, sizeof(buf), "scan: 扫到 %d 个「像格坐标」的 DWORD，开始按 stride 聚类", g_hitN);
@@ -2483,7 +2716,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.20 已进入 gamemd.exe 进程（首轮扫描已提前到第 2 拍）");
+    RawLog("load: AutoCrateHook v0.9.24 已进入 gamemd.exe 进程（反推对象数组 base/stride）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
