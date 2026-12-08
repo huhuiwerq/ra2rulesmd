@@ -1,30 +1,28 @@
-// AutoCrateHook.cpp  v0.9.10  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.11  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.10（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.10” 开头，且日志里
-//     `hb:` 会带「由线程代报」字样（说明回调自己不再写日志）。
+//  ★ 版本标记：v0.9.11（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.11” 开头，
+//     且日志首行 load: 含「只读诊断模式」字样。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.10 把 hook 回调压到极限（崩溃第三次返工）
-//      v0.9.6 日志显示：`hb:` 是崩溃前最后一行，即崩在回调进入之后。回调里当时还有
-//      EnsureInit / CheckGuard / StepIfDue（v0.9.8 已移除）、BeatOnce 打日志、
-//      NoteUnitSeen（std::map 分配）。现在这三样也全部移走：
-//        · 不打日志（RawLog 留给线程）
-//        · 不分配内存（不再调 NoteUnitSeen）
-//        · 不用 __try（SEH 与 C++ EH 混用本身有风险）
-//      回调只剩：InterlockedIncrement / InterlockedExchange + 一次补调 + 一次返回。
-//      线程侧：`hb:` 由 g_syringeHits 从 0 变正时代报；单位由 g_hookUnit 采样后
-//      在 StepIfDue 里调 NoteUnitSeen（线程里做，安全）。
+//  v0.9.11 先做「崩溃归属」判定，暂不装 hook（.inj 那行已注释）
+//      v0.9.10 实机日志（16:27~16:28）铁证：
+//        · `selfhook: [selfhook] enable=0，不安装` —— 自装 hook 一个字节都没写
+//        · `Syringe 回调 0 次`（8 拍全 0），全程无 hb: 行
+//        · 日志在 16:28:16 中断，而崩溃时进载具
+//      → 我们的回调一次都没被调用，插件逻辑完全不参与，游戏仍然崩。
+//      结论：崩溃源不在插件逻辑，只剩两种可能：Syringe 写 jmp 破坏了代码，或游戏/Ares 本身。
+//      因此 .inj 里 `4D9427=AutoCrate_Tick,5` 已注释掉，本版只跑只读诊断（线程照常，
+//      读箱子/读页状态/报 hookstat），用于把这两种可能切开。
+//
+//  v0.9.10 把 hook 回调压到极限
+//      回调只剩 6 处原子操作 + 一次补调 + 一次返回：不分配内存、不写文件、不用 __try。
+//      hb 由线程代报，单位由 g_hookUnit 采样后在线程里 NoteUnitSeen。
 //
 //  v0.9.9 修「配置没先加载，selfhook.enable=0 被忽略」
 //      ThreadPrologue 直接跑 AdaptToRelocatedExe / InstallSelfHook，而 LoadCfg 在 EnsureInit、
-//      EnsureInit 又要等 StepIfDue 才首次调用 → 读到 Cfg 默认值（selfHookEnable=true），
-//      ini 的 enable=0 无效，自装 hook 照装并与 Syringe 抢 0x0244FAE0。
+//      EnsureInit 又要等 StepIfDue 才首次调用 → 读到 Cfg 默认值（selfHookEnable=true）。
 //      现在 ThreadPrologue 在 LogSelfExports 之前先调 EnsureInit()。
-//
-//  v0.9.8 崩溃的真正修法：把 hook 回调里的重逻辑全部搬走
-//      AutoCrate_Tick 原来在引擎 Mission_Enter 内部执行读内存、扫 256 槽、写日志。
-//      逻辑改由工作线程做（ActiveTankAddr 回退链 g_guardUnit → g_hookUnit → tank.addr）。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -2128,7 +2126,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.10 已进入 gamemd.exe 进程（配置先行；回调零分配零IO，hb 由线程代报）");
+    RawLog("load: AutoCrateHook v0.9.11 已进入 gamemd.exe 进程（只读诊断模式：.inj 的 hook 行已注释，用于判定崩溃归属）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
