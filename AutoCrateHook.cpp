@@ -1,35 +1,31 @@
-// AutoCrateHook.cpp  v0.9.17  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.18  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.17（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.17” 开头，
-//     且日志新增 `hookstate(...): 0x........（实际 hook 点，不再是写死的 4D9427）`。
+//  ★ 版本标记：v0.9.18（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.18” 开头。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
+//  v0.9.18 修两处编译错误（v0.9.17 在 CI 上 MSVC 直接报错）
+//     ① 953 行 error C4473/warning：把字面量 "Crate at %d,%d" 直接当格式串写进
+//        snprintf，其中的 %d 被 MSVC 当成占位符（需 3 个参数，只给了 1 个）。
+//        修法：字面量里的 % 转义为 %%d → 格式串 "str: 找到 \"Crate at %%d,%%d\" @ 0x%08X"。
+//     ② 1103 行 error C2660：RawLog 只接受一个 const char*，却给它传了
+//        "…候选 %d 个…" + okCount 两个参数。修法：先 snprintf 到 buf，再 RawLog(buf)。
+//     附：全文件 snprintf 占位符与参数数量已逐一核对，其余全部匹配；
+//        Log / BeatOnce 是变参函数（const char* fmt, ...），不受影响。
+//
 //  v0.9.17 按用户 6 条代码审查逐项修（线程安全 + 诊断）
-//     ① g_seenUnits 双线程裸访问 → 配 CRITICAL_SECTION（懒初始化 SeenLock/SeenUnlock），
-//        NoteUnitSeen（hook 线程写）与 StepIfDue 清理块（worker 线程遍历 erase）都持锁，
-//        写日志前先放锁；
-//     ② EnsureInit 先置位再加载 → 改三态（0=未开始 1=正在加载 2=完成），
-//        其他线程见 1 必须等 2（最多 3 秒），避免读到半初始化的 g_cfg；
-//     ③ worker 线程直接调 MoveTo 虚函数 → SendMove 增加守卫，g_lastDriver==1 时
-//        只记一行不发送，移动指令只在 hook 回调（主线程）下发；
-//     ④ DllMain 里调 _beginthreadex（CRT 初始化 + 加载器锁）→ 改为原生 CreateThread
-//        起 BootstrapThread，Sleep 10ms 后再 _beginthreadex 起 WorkerThread；
-//     ⑤ E9 rel32 无范围检查 → 写入前判 ±2GB，超范围记日志并恢复页保护后拒装；
-//     ⑥ LogHookState 硬编码 0x004D9427 → 改用 g_hookTarget，重定位场景下另打
-//        hook@vanilla 一行做对照。
+//     ① g_seenUnits 双线程裸访问 → CRITICAL_SECTION（SeenEnsure 懒初始化 + SeenLock/SeenUnlock），
+//        NoteUnitSeen 与 StepIfDue 清理块持锁，写日志前先放锁；
+//     ② EnsureInit 先置位再加载 → 三态 0/1/2，见 1 必须等 2（最多 3 秒）；
+//     ③ worker 线程直接调 MoveTo → SendMove 加 g_lastDriver==1 守卫，只记不发；
+//     ④ DllMain 调 _beginthreadex → 改 CreateThread 起 BootstrapThread，Sleep 10ms 后再起 worker；
+//     ⑤ E9 rel32 无范围检查 → 判 ±2GB，超范围记日志 + 恢复页保护 + 拒装；
+//     ⑥ LogHookState 硬编码 0x004D9427 → 改用 g_hookTarget，另打 hook@vanilla 对照。
 //
 //  v0.9.16 修扫描起点把整个游戏模块漏掉
 //     gamemd.exe 基址 0x00400000、格式串 0x0081CF10、push 指令 0x0048256F、
-//     箱子数据 0x0087F7E8 全部低于 v0.9.14 的起点 0x01000000 → FindByteSeq 与
-//     ScanRegionsForHits 一个字节都没扫到。两处起点统一回到 0x00400000；
-//     低址文本噪声改由「ASCII 4 字节判定 + 256 槽空槽≥200 验证」拦截。
-//
-//  v0.9.15 用格式串反查引用定位箱子结构（不再盲扫）
-//     movsx ecx,word[esi+26](Y) / movsx edx,word[esi+24](X) / push 0081CFAC 为依据：
-//     搜 "Crate at %d,%d" → 搜 push imm32 → 回溯 96 字节解析 movsx/movzx [reg+disp]，
-//     打出的 disp 即槽内偏移（线索 0x24 / 0x26）。+0x24/+0x26 是两个独立 WORD，
-//     与旧实测「+0x08 单 DWORD 装 x/y」是两套结构，说明 0x0087F7E8 本就不是箱子表。
+//     箱子数据 0x0087F7E8 全部低于 v0.9.14 的起点 0x01000000 → 两处扫描一个字节都没扫到。
+//     起点统一回到 0x00400000；低址文本噪声改由「ASCII 4 字节判定 + 256 槽空槽≥200 验证」拦截。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -950,7 +946,7 @@ static void XrefCrateFormatString() {
         return;
     }
     for (int i = 0; i < sn; ++i) {
-        std::snprintf(b, sizeof(b), "str: 找到 \"Crate at %d,%d\" @ 0x%08X", (unsigned)strHit[i]);
+        std::snprintf(b, sizeof(b), "str: 找到 \"Crate at %%d,%%d\" @ 0x%08X", (unsigned)strHit[i]);
         RawLog(b);
     }
 
@@ -1100,7 +1096,10 @@ static int LogCrateCandidates() {
             ++okCount;
         }
     }
-    RawLog("scan: 完成。结构合格的候选 %d 个。对照游戏里宝箱的实际格子挑一个 base；地图上最好先放 1~2 个箱子再扫。", okCount);
+    std::snprintf(buf, sizeof(buf),
+                  "scan: 完成。结构合格的候选 %d 个。对照游戏里宝箱的实际格子挑一个 base；"
+                  "地图上最好先放 1~2 个箱子再扫。", okCount);
+    RawLog(buf);
     return okCount;
 }
 
@@ -2480,7 +2479,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.17 已进入 gamemd.exe 进程（线程安全修订；从 0x00400000 起扫）");
+    RawLog("load: AutoCrateHook v0.9.18 已进入 gamemd.exe 进程（修编译错误；从 0x00400000 起扫）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
