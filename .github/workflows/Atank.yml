@@ -30,10 +30,9 @@ jobs:
     - name: 整理打包文件
       run: |
         mkdir dist
-        copy build\Release\ATank.dll dist\
+        copy build\ATank.dll dist\
         copy ATank.dll.inj dist\
         dir dist
-
     - name: 上传编译结果 (DLL和INJ)
       uses: actions/upload-artifact@v4
       with:
