@@ -1,4 +1,4 @@
-name: Build CrateScanner DLL
+name: Build ATank DLL
 
 on:
   push:
@@ -29,12 +29,12 @@ jobs:
     - name: 整理打包文件
       run: |
         mkdir dist
-        copy build\Release\CrateScanner.dll dist\
-        copy CrateScanner.dll.inj dist\
+        copy build\Release\ATank.dll dist\
+        copy ATank.dll.inj dist\
         dir dist
 
     - name: 上传编译结果 (DLL和INJ)
       uses: actions/upload-artifact@v4
       with:
-        name: CrateScanner-Build
+        name: ATank-Build
         path: dist/
