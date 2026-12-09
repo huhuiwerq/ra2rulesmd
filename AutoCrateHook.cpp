@@ -1,18 +1,27 @@
-// AutoCrateHook.cpp  v0.9.28  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.30  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.28（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.28” 开头，
-//     且日志里会同时出现 `tbl #N:` 与 `tblstat #N:` 两类行（箱表时机状态机）。
+//  ★ 版本标记：v0.9.30（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.30” 开头，
+//     且日志 tblstat 行会出现「未提交（还在主菜单/加载中）」这一种状态。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.28 按「进图前后箱表状态」决定标定时机（本轮关键修正）
-//     用户实测：① 进游戏前（主菜单）0x0087F940 仍有值 —— 那是上一局留下的；
-//     ② 进入游戏中时数值全部为 00；③ 进游戏后 +0x4C/+0x4E 才重新生成。
-//     含义：在①标定读到的是上一局的坐标，在②标定读到全 0（白跑 6.8 万次读）——
-//     两种都不该用。改动：新增 ProbeCrateTableBlock（整块 24KB 非零探针，
-//     不依赖 stride/cell）+ UpdateCrateTableTiming 状态机，只有「本进程内先见全零、
-//     之后重新有值」才触发标定；箱表归零时复位本局标记，于是每局各标一次。
-//     新增 ini：[map] calibrate_mode / calibrate_delay_ms / calibrate_wait_sec。
+//  v0.9.30 按 v0.9.28 实机日志修三处（此前两处会把人带偏）
+//     ① 扫描命中自己：日志 `code: 命中 @ 0x7A025F80` 而本 DLL base=0x7A000000 ——
+//        kPat 那 8 字节存在本 DLL 的只读数据里，FindByteSeq 扫到了自己。
+//        加 IsSelfModuleAddress()，FindByteSeq / ScanRegionsForHits 都跳过自身映像。
+//     ② 探针分不清「未提交」与「全零」：0x0087F940 整块 State=RESERVE 时
+//        ProbeCrateTableBlock 只返回 -1，tblstat 一律写「读不到」，看不出还在主菜单。
+//        改为一律先 VirtualQuery：RESERVE→-2，tblstat 明写「未提交（还在主菜单/加载中）」。
+//     ③ hookstate 误判：0x004D9427 是 00 B6 69 01 00（壳的原始数据）也被写成
+//        「已被改写（hook 装上了）」。改成三态：原版 E8 / 我方 E9 / 其它（壳数据，别当装上了）。
+//
+//  v0.9.29 只改构建脚本：CMakeLists.txt 首行必须是 # 注释（写成 // 会让 cmake
+//     在 CMakeLists.txt:1 报 Parse error）；cpp/inj/ini 未改动。
+//
+//  v0.9.28 按「进图前后箱表状态」决定标定时机
+//     用户实测：① 主菜单 0x0087F940 仍有值（上一局留下的）；② 进图中全 00；③ 进图后才重新生成。
+//     新增 ProbeCrateTableBlock（24KB 整块非零探针，不依赖 stride/cell）+ 状态机，
+//     只有「本进程内先见全零、之后重新有值」才标定；箱表归零即复位本局标记（每局各标一次）。
 //
 //  v0.9.27 用「已知箱数」当判据（用户实测 3 个箱子 → 3 条真坐标）
 //     ini 新增 [map] crate_count；AutoCalibrateCrateTable 收集全部「有效>0」组合，
@@ -898,6 +907,27 @@ static bool ByteSeqMatchAt(const unsigned char* p, const char* pat, int n) {
     return true;
 }
 
+// ============================================================
+// v0.9.30：判断地址是否落在本 DLL 自身映像内。
+// 必须跳过自己 —— kPat 这 8 个特征字节就存在本 DLL 的只读数据里，
+// 不排除的话扫描必然命中自己：实机日志 `code: 命中 @ 0x7A025F80`，
+// 而本次运行 pin: base=0x7A000000，命中点完全落在 DLL 内部，
+// 后面 4 段 dump 打出来的也全是本 DLL 的日志字符串。
+// ============================================================
+static bool IsSelfModuleAddress(std::uint32_t a) {
+    const std::uintptr_t b = (std::uintptr_t)g_hinst;
+    if (!b || !a) return false;
+    const std::uintptr_t p = (std::uintptr_t)a;
+    if (p < b) return false;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const IMAGE_NT_HEADERS32* nt =
+        (const IMAGE_NT_HEADERS32*)(b + (std::uintptr_t)(unsigned)dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const std::uintptr_t sz = (std::uintptr_t)nt->OptionalHeader.SizeOfImage;
+    return (sz != 0) && (p < b + sz);
+}
+
 // 全内存搜一段字节序列，返回命中数（地址写进 out，最多 outMax 个）。
 // 只扫 COMMIT 且可读的区域；单区最多看 64MB，避免撞上超大映射卡住。
 static int FindByteSeq(const char* pat, int patLen, std::uint32_t* out, int outMax) {
@@ -930,6 +960,8 @@ static int FindByteSeq(const char* pat, int patLen, std::uint32_t* out, int outM
             }
             for (std::size_t i = 0; i + (std::size_t)patLen <= got; ++i) {
                 if (ByteSeqMatchAt(buf + i, pat, patLen)) {
+                    // v0.9.30：命中落在本 DLL 里就不算 —— 特征字节本身就在自己的只读数据中
+                    if (IsSelfModuleAddress((std::uint32_t)(q + i))) continue;
                     out[found++] = (std::uint32_t)(q + i);
                     if (found >= outMax) break;
                 }
@@ -1082,7 +1114,8 @@ static void ScanRegionsForHits() {
                 for (std::uintptr_t i = 0; i < n && g_hitN < 16384; ++i) {
                     const std::uint32_t v = q[i];
                     const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
-                    if (x > 0 && x < g_mapW && y > 0 && y < g_mapH && !LooksLikeAsciiText(v))
+                    if (x > 0 && x < g_mapW && y > 0 && y < g_mapH && !LooksLikeAsciiText(v) &&
+                        !IsSelfModuleAddress((std::uint32_t)(rb + i * 4)))   // v0.9.30：别把自己数据当候选
                         g_hitPos[g_hitN++] = (std::uint32_t)(rb + i * 4);
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1224,7 +1257,16 @@ static int ProbeCrateTableBlock(int* pNonZero) {
         }
     }
     if (pNonZero) *pNonZero = nz;
-    if (okSeg == 0) return -1;
+    if (okSeg == 0) {
+        // v0.9.30：区分「还没进对局（整块未提交）」与「真的读失败」。
+        // 实机日志：0x0087F940 State=RESERVE Protect=0x0，7 拍全程如此 ——
+        // 这正是主菜单期的样子，此时任何标定都不可能成功。
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)(std::uintptr_t)base, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State == MEM_RESERVE)
+            return -2;
+        return -1;
+    }
     return (nz == 0) ? 0 : 1;
 }
 
@@ -1391,7 +1433,21 @@ static void UpdateCrateTableTiming(int beatNo) {
 
     int nz = 0;
     const int st = ProbeCrateTableBlock(&nz);
-    if (st < 0) return;                     // 读不到就先不动，下拍再看
+    if (st < 0) {
+        // v0.9.30：整块未提交（RESERVE）= 还在主菜单 / 地图没开始；只在状态变化时提示一次，
+        // 否则每 10 秒刷一行没意义。这也解释了「读不到」而不是「全零」。
+        s_tblNonZero = nz;
+        if (s_tblPrev != st) {
+            s_tblPrev = st;
+            if (st == -2) {
+                RawLog("tbl: 箱表 0x0087F940 整块未提交（State=RESERVE）—— 现在还在主菜单/加载中；"
+                       "进对局后它才会被提交，届时自动开始标定");
+            } else {
+                RawLog("tbl: 箱表 0x0087F940 读取失败（不是未提交，是读保护或地址无效）—— 先不动");
+            }
+        }
+        return;
+    }
     s_tblNonZero = nz;
     const DWORD now = GetTickCount();
     if (!s_tblStart) s_tblStart = now;
@@ -2337,7 +2393,8 @@ static void StepIfDue() {
             int tnz = 0, tno = 0, tst = -1;
             GetCrateTblStatus(&tnz, &tno, &tst);
             Log("tblstat #%d: 箱表=%s 非零DWORD=%d 第%d局 标定=%s", beatNo,
-                tst < 0 ? "读不到" : (tst == 0 ? "全零（加载中/未开局）" : "有值"),
+                tst == -2 ? "未提交（还在主菜单/加载中）"
+                          : (tst < 0 ? "读不到" : (tst == 0 ? "全零（加载中/未开局）" : "有值")),
                 tnz, tno, g_calibDone ? "已完成" : "未完成");
         }
 
@@ -2991,7 +3048,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.28 已进入 gamemd.exe 进程（按箱表清零→有值跃迁决定标定时机）");
+    RawLog("load: AutoCrateHook v0.9.30 已进入 gamemd.exe 进程（探针区分未提交/全零，扫描不再命中自身）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
@@ -3109,13 +3166,16 @@ static void LogHookState(const char* when) {
     }
     const bool vanilla = (b[0] == 0xE8 && b[1] == 0xC4 && b[2] == 0x44 && b[3] == 0x23 && b[4] == 0x00);
     const bool allZero = (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0);
-    char buf[280];
+    const bool ours = (b[0] == 0xE9);      // v0.9.30：selfhook 写的正是 E9 rel32
+    char buf[300];
     std::snprintf(buf, sizeof(buf),
                   "hookstate(%s): 0x%08X = %02X %02X %02X %02X %02X → %s",
                   when, (unsigned)ta, b[0], b[1], b[2], b[3], b[4],
                   vanilla ? "原版 call 0x70D8F0（hook 未装）"
-                          : (allZero ? "全零（看上一行 State，多半是未提交页）"
-                                     : "已被改写（hook 装上了）"));
+                          : (ours ? "我方 E9 跳转（selfhook 已安装）"
+                                  : (allZero ? "全零（看上一行 State，多半是未提交页）"
+                                             : "既非原版 E8 也不是 E9 —— 这里不是可 hook 的代码"
+                                               "（壳/数据区/别的插件），不要当成装上了")));
     RawLog(buf);
 }
 
