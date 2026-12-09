@@ -9,7 +9,7 @@ endif()
 
 add_library(ATank SHARED
     Tankkx.cpp
-    version.rc
+# version.rc
 )
 
 set_target_properties(ATank PROPERTIES
