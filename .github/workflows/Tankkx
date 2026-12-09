@@ -1,0 +1,40 @@
+name: Build CrateScanner DLL
+
+on:
+  push:
+    branches: [ "main", "master" ] # 当推送到主分支时触发
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:               # 允许你手动点击按钮触发编译
+
+jobs:
+  build:
+    runs-on: windows-latest        # 使用云端 Windows 服务器
+
+    steps:
+    - name: 检出代码
+      uses: actions/checkout@v4
+
+    - name: 配置 MSVC 编译环境 (x86/32位)
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x86                  # 必须指定 32 位，红警2是32位游戏
+
+    - name: 配置 CMake
+      run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+
+    - name: 编译 (Release)
+      run: cmake --build build --config Release
+
+    - name: 整理打包文件
+      run: |
+        mkdir dist
+        copy build\Release\CrateScanner.dll dist\
+        copy CrateScanner.dll.inj dist\
+        dir dist
+
+    - name: 上传编译结果 (DLL和INJ)
+      uses: actions/upload-artifact@v4
+      with:
+        name: CrateScanner-Build
+        path: dist/
