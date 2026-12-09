@@ -1,43 +1,36 @@
-// AutoCrateHook.cpp  v0.9.24  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.28  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.24（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.24” 开头，
-//     且日志出现 `obj: stride=0x.. base=0x........ → [map] map_obj=...` 行。
+//  ★ 版本标记：v0.9.28（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.28” 开头，
+//     且日志里会同时出现 `tbl #N:` 与 `tblstat #N:` 两类行（箱表时机状态机）。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.24 由命中地址反推对象数组 base / stride（CE 断点给出实证）
-//     用户 CE 断点实测（2026-12-08 23:11，命中 0x0048246F）：
-//         ESI = 0x1C36DEB0（箱子对象），EAX=0x89=137(Y)，ECX=0x5D=93(X)
-//         0x00482465  0F BF 46 26  movsx eax, word [esi+26]   ; Y
-//         0x00482469  0F BF 4E 24  movsx ecx, word [esi+24]   ; X
-//         0x0048246F  68 D0CF8100  push 0081CFD0  ("Crate at %d,%d contains money")
-//     注意 +82465（money，eax/ecx）与 +82565（explosives，ecx/edx）是两个分支，
-//     对 +8256F 下断点没反应是因为地图上刷的不是爆箱 —— 每类箱子各有自己的输出分支，
-//     但都读 [esi+24]/[esi+26]，字段偏移一致。
-//     关键推论：X@+0x24、Y@+0x26 各一个 WORD，连写正好是一个 DWORD（低16=X、高16=Y），
-//     与 ScanRegionsForHits 记录的「格坐标 DWORD」是同一字段 → 命中地址 -0x24 = 对象起始。
-//     本版新增 AnalyzeCrateObjectArray：把所有命中地址减 0x24、排序、统计相邻差值，
-//     取频次最高的三个 stride，各求最长等差链（≥3 个），输出
-//     `[map] map_obj / crate_stride / crate_off=0x24 / crate_cell_off=0` 与首几个坐标。
+//  v0.9.28 按「进图前后箱表状态」决定标定时机（本轮关键修正）
+//     用户实测：① 进游戏前（主菜单）0x0087F940 仍有值 —— 那是上一局留下的；
+//     ② 进入游戏中时数值全部为 00；③ 进游戏后 +0x4C/+0x4E 才重新生成。
+//     含义：在①标定读到的是上一局的坐标，在②标定读到全 0（白跑 6.8 万次读）——
+//     两种都不该用。改动：新增 ProbeCrateTableBlock（整块 24KB 非零探针，
+//     不依赖 stride/cell）+ UpdateCrateTableTiming 状态机，只有「本进程内先见全零、
+//     之后重新有值」才触发标定；箱表归零时复位本局标记，于是每局各标一次。
+//     新增 ini：[map] calibrate_mode / calibrate_delay_ms / calibrate_wait_sec。
 //
-//  v0.9.23 扩大 dump 并自动定位函数入口
-//     命中点前后 dump 1024 字节（code-a~d + code-hit）；FindFnPrologue 往前 2048 字节
-//     找 55 8B EC / 83 EC / 81 EC 序言，定位入口后 dump code-fn。
+//  v0.9.27 用「已知箱数」当判据（用户实测 3 个箱子 → 3 条真坐标）
+//     ini 新增 [map] crate_count；AutoCalibrateCrateTable 收集全部「有效>0」组合，
+//     按 ①匹配箱数 ②去重==有效 ③有效数升序 排序，输出前 5 个并给 ★ 标记。
 //
-//  v0.9.22 改用「搜代码字节」定位箱子遍历函数
-//     0x00482565 = 0F BF 4E 26、0x00482569 = 0F BF 56 24 → 直接搜这 8 字节；
-//     并修掉字符串模式含 NUL 的错（真实串是 "...contains explosives"，第 15 字节是空格）。
+//  v0.9.26 按用户实测扩展标定范围（0x4C/0x4E 是关键线索）
+//     cell 候选把 0x4C/0x4E 排最前；stride 扩到 8..0x60 共 22 档（264 组合 × 256 槽）。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
 //
-//  实机已知（2026-12-08 日志 + CE 截图/断点）：
-//     gamemd.exe base=0x00400000；箱子对象字段 X@+0x24(Y@+0x26)，各 WORD
-//     断点样本：ESI=0x1C36DEB0 → 格 (93,137)
-//     字符串族 0x0081CF8C 起 10 个变体（napalm/explosives/money/unit/reveal/shroud/tiberium/gas…）
-//     坐标换算「格×256+128」已由 0x004824FD~0x0048250D 印证，与 SendMove 实现一致
-//     社区偏移 0x0087F7E8 在该 exe 上 State=RESERVE、RVA 0x47F7E8 不在任何节 → 无效
-//     .inj 的 4D9427=AutoCrate_Tick,5 仍注释 → Syringe 回调 0 次，全靠工作线程驱动
+//  实机已知（2026-12-08/09 日志 + CE）：
+//     箱表基址 0x0087F940；坐标字段 +0x4C(X)/+0x4E(Y)，各 WORD
+//     实测 3 个箱子 → 该字段只有 3 条真坐标，其余为 0x000FFF 类哨兵
+//     主菜单保留上一局的值；进图加载时箱表清零；进图后箱子重新生成
+//     箱子对象字段 X@+0x24（Y@+0x26）；断点样本 ESI=0x1C36DEB0 → 格(93,137)
+//     坐标换算「格×256+128」已由 0x004824FD~0x0048250D 印证
+//     .inj 的 4D9427 处为 00 B6 69 01 00（非原版 call），保持注释
 #ifndef AUTOCRATE_USE_THREAD
 #  define AUTOCRATE_USE_THREAD 1
 #endif
@@ -519,6 +512,12 @@ struct Cfg {
     int crateStride = 0x10;            // 每个槽位跨度
     int crateCellOff = 0x0C;           // 槽内格坐标偏移（u32 低 16 位 x、高 16 位 y）
     int crateSlots = 0x100;            // 槽位个数
+    int crateCount = 0;                // v0.9.27：已知宝箱数量（0=未知），标定时优先匹配该数量
+    // v0.9.28：标定时机。实测「主菜单保留上一局的值 / 进图加载时箱表清零 / 进图后箱子才重新生成」，
+    // 所以默认只等「清零 → 重新有值」这次跃迁之后再标定。
+    int calibMode = 0;                 // 0=auto（等跃迁，每局一次）1=force（旧行为：按扫描拍标定）2=off
+    int calibDelayMs = 1500;           // 跃迁后再等多久才读（给箱子生成留时间）
+    int calibWaitSec = 900;            // 等跃迁的上限秒数，超时只提示、不自动标定
     int crateScanMs = 0;               // 0 = 每次都读；>0 = 按毫秒节流自动扫偏移
     std::vector<int> crateOffCands;    // v0.5.2：候选偏移列表（空 = 只用 crate_off 单值）
     // v0.9.5：(偏移, 步长, 格内偏移) 三元组候选，来自 ini 的 crate_combos。
@@ -674,6 +673,10 @@ static bool LoadCfg(Cfg& c) {
     c.crateStride = (int)IniNum("map", "crate_stride", c.crateStride);
     c.crateCellOff = (int)IniNum("map", "crate_cell_off", c.crateCellOff);
     c.crateSlots = (int)IniNum("map", "crate_slots", c.crateSlots);
+    c.crateCount = (int)IniNum("map", "crate_count", c.crateCount);
+    c.calibMode = (int)IniNum("map", "calibrate_mode", c.calibMode);
+    c.calibDelayMs = (int)IniNum("map", "calibrate_delay_ms", c.calibDelayMs);
+    c.calibWaitSec = (int)IniNum("map", "calibrate_wait_sec", c.calibWaitSec);
     c.crateScanMs = (int)IniNum("map", "crate_scan_ms", c.crateScanMs);
     c.mapObjIsPtr = IniFlag("map", "map_obj_is_ptr", c.mapObjIsPtr);
     c.rebaseEnable = IniFlag("game", "rebase", c.rebaseEnable);
@@ -1186,6 +1189,264 @@ static void ScanCrateCodePatterns() {
 // 与 ScanRegionsForHits 记录的「格坐标 DWORD」是同一个字段。
 // 因此：命中地址 - 0x24 = 对象起始地址；一批对象之间应当等差，那个差值就是 stride。
 // ============================================================
+// ============================================================
+// v0.9.25：给定箱表基址，自动试出 stride 与格坐标在槽内的偏移。
+// 依据用户 CE 内存视图（2026-12-09 00:28）：
+//     AllocationBase=00400000  基址=0087F000  大小=23000  模块=gamemd.exe
+//     0x0087F940 那一屏：0x07D2B518 每 16 字节重复（像指针）、52 19 / E0 14 像 ID，
+//     都不像格坐标（坐标应是 1..512 的 WORD 对）→ stride 与坐标偏移只能靠试。
+// 判据：256 槽里能读出「x,y 都在 1..地图尺寸」的组合才计分，取得分最高者。
+// 基址读不到（还没进对局）时不置 s_done，留给下一轮扫描重试。
+// ============================================================
+// ============================================================
+// v0.9.28：整块探针 —— 判断 0x0087F940 起 24KB 内有没有任何非零 DWORD。
+// 不依赖 stride/cell（最大 stride 0x60 × 256 槽 = 0x6000，覆盖全部候选），
+// 于是「整块全 0」就等价于「加载中被清零 / 箱子还没生成」。
+// 返回 0=全零 1=有值 -1=读不到；*pNonZero 交出非零 DWORD 个数。
+// ============================================================
+static int ProbeCrateTableBlock(int* pNonZero) {
+    const std::uint32_t base = 0x0087F940u;
+    const int kSeg = 0x1000;
+    const int kSpan = 0x6000;
+    unsigned char seg[0x1000];
+    int nz = 0, okSeg = 0;
+    for (int off = 0; off < kSpan; off += kSeg) {
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(),
+                               (LPCVOID)(std::uintptr_t)(base + (std::uint32_t)off),
+                               seg, (SIZE_T)kSeg, &got) || got != (SIZE_T)kSeg)
+            continue;
+        ++okSeg;
+        for (int i = 0; i < kSeg; i += 4) {
+            std::uint32_t v = 0;
+            std::memcpy(&v, seg + i, 4);
+            if (v != 0) ++nz;
+        }
+    }
+    if (pNonZero) *pNonZero = nz;
+    if (okSeg == 0) return -1;
+    return (nz == 0) ? 0 : 1;
+}
+
+// v0.9.28：本局（一次「清零 → 重新有值」）是否已标定；箱表归零时由状态机复位。
+static bool g_calibDone = false;
+
+static void AutoCalibrateCrateTable(const char* why) {
+    if (g_calibDone) return;
+
+    const std::uint32_t base = 0x0087F940u;
+    std::uint32_t probe = 0;
+    if (!SafeRead32(base, &probe)) {
+        RawLog("calib: 0x0087F940 读不到（可能还没进对局），下一拍再试");
+        return;                                  // 不置 done，下次再试
+    }
+    {
+        int nz = 0;
+        if (ProbeCrateTableBlock(&nz) == 0) {
+            RawLog("calib: 箱表当前整块为 00（加载中或箱子还没生成）—— 本次不标定，等箱子出现后再试");
+            return;
+        }
+    }
+    g_calibDone = true;
+    if (why && *why) {
+        char w[220];
+        std::snprintf(w, sizeof(w), "calib: 触发时机 —— %s", why);
+        RawLog(w);
+    }
+
+    // v0.9.26：用户实测「捡到箱子后 +0x4C 与 +0x4E 的数值同步变动」——
+    // 捡箱是直接事件证据，这两个相邻 WORD 很可能就是槽内 X/Y。
+    // ① cell 候选把 0x4C/0x4E 排最前（旧列表只到 0x2C，根本没试到它们）；
+    // ② stride 上限从 0x40 提到 0x60 —— 坐标在 +0x4E 的槽至少 0x50 字节。
+    static const int kSt[] = {8, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30,
+                              0x34, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60};
+    static const int kCo[] = {0x4C, 0x4E, 0x24, 0x26, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x00};
+    const int nSt = (int)(sizeof(kSt) / sizeof(kSt[0]));
+    const int nCo = (int)(sizeof(kCo) / sizeof(kCo[0]));
+    const int mw = (int)g_mapW, mh = (int)g_mapH;
+
+    char b[520];
+
+    // v0.9.27：不再只留一个「最高分」，而是把所有能读出合法坐标的组合都收集起来。
+    // 用户实测：地图上放 3 个宝箱时，+0x4C/+0x4E 恰好只有 3 条有真坐标、其余是 0x000FFF
+    // 这类哨兵 —— 于是「有效数 == 已知箱数」成为最强的判据（比单纯取最大分可靠：
+    // 取最大分会挑中被噪声灌满的组合）。
+    struct CCal { int valid; int dist; int st; int co; };
+    static CCal cal[600];
+    int cn = 0;
+
+    for (int si = 0; si < nSt; ++si) {
+        for (int ci = 0; ci < nCo; ++ci) {
+            const int st = kSt[si], co = kCo[ci];
+            int valid = 0;
+            std::map<int, int> dcnt;
+            for (int k = 0; k < 256; ++k) {
+                std::uint32_t v = 0;
+                const std::uint32_t a = base + (std::uint32_t)(k * st + co);
+                if (!SafeRead32(a, &v)) break;
+                if (v == 0 || v == 0xFFFFFFFFu) continue;
+                const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
+                if (x < 1 || x >= mw || y < 1 || y >= mh) continue;   // 哨兵（如 0x000FFF）在此被排除
+                ++valid;
+                ++dcnt[(x << 16) | y];
+            }
+            if (valid > 0 && cn < 600) {
+                cal[cn].valid = valid;
+                cal[cn].dist = (int)dcnt.size();
+                cal[cn].st = st;
+                cal[cn].co = co;
+                ++cn;
+            }
+        }
+    }
+    if (cn == 0) {
+        RawLog("calib: 基址 0x0087F940 上没有任何 stride/cell 组合能读出合法坐标 —— "
+               "地图上可能还没有宝箱，或这块不是箱表");
+        return;
+    }
+
+    // 插入排序：① 与已知箱数完全一致 ② 去重数==有效数（无重复，每槽一个真箱子）③ 有效数小的靠前
+    const int want = g_cfg.crateCount;
+    for (int i = 1; i < cn; ++i) {
+        const CCal key = cal[i];
+        const bool keyMatch = (want > 0) && (key.valid == want) && (key.dist == want);
+        int j = i - 1;
+        while (j >= 0) {
+            const bool curMatch = (want > 0) && (cal[j].valid == want) && (cal[j].dist == want);
+            bool keyFirst;
+            if (keyMatch != curMatch) keyFirst = keyMatch;
+            else if ((key.dist == key.valid) != (cal[j].dist == cal[j].valid)) keyFirst = (key.dist == key.valid);
+            else keyFirst = (key.valid < cal[j].valid);
+            if (!keyFirst) break;
+            cal[j + 1] = cal[j];
+            --j;
+        }
+        cal[j + 1] = key;
+    }
+
+    // 输出前 5 个候选
+    for (int i = 0; i < cn && i < 5; ++i) {
+        char ex[260];
+        ex[0] = '\0';
+        int eo = 0, shown = 0;
+        for (int k = 0; k < 256 && shown < 4; ++k) {
+            std::uint32_t v = 0;
+            if (!SafeRead32(base + (std::uint32_t)(k * cal[i].st + cal[i].co), &v)) break;
+            if (v == 0 || v == 0xFFFFFFFFu) continue;
+            const int x = (int)(v & 0xFFFF), y = (int)((v >> 16) & 0xFFFF);
+            if (x < 1 || x >= mw || y < 1 || y >= mh) continue;
+            eo += std::snprintf(ex + eo, sizeof(ex) - (size_t)eo, "(%d,%d) ", x, y);
+            ++shown;
+        }
+        const bool match = (want > 0) && (cal[i].valid == want) && (cal[i].dist == want);
+        std::snprintf(b, sizeof(b),
+                      "calib: #%d stride=0x%X cell=+0x%X 有效=%d 去重=%d%s 例=%s",
+                      i + 1, (unsigned)cal[i].st, (unsigned)cal[i].co,
+                      cal[i].valid, cal[i].dist, match ? " ★匹配箱数" : "", ex);
+        RawLog(b);
+    }
+
+    const bool topMatch = (want > 0) && (cal[0].valid == want) && (cal[0].dist == want);
+    if (topMatch) {
+        std::snprintf(b, sizeof(b),
+                      "calib: 建议填 [map] map_obj=0x%08X crate_stride=0x%X crate_off=0x%X crate_cell_off=0",
+                      (unsigned)base, (unsigned)cal[0].st, (unsigned)cal[0].co);
+        RawLog(b);
+    } else if (want > 0) {
+        std::snprintf(b, sizeof(b),
+                      "calib: 没有任何组合的有效数等于 [map] crate_count=%d —— "
+                      "若箱子数与地图实际不符，先改正它；否则说明这块不是箱表",
+                      want);
+        RawLog(b);
+    }
+
+}
+
+// ============================================================
+// v0.9.28：箱表时机状态机。
+// 用户实机观测（2026-12-09）：
+//   ① 进游戏前（主菜单）—— 0x0087F940 有值，那是上一局留下的；
+//   ② 进入游戏中（加载）—— 数值全部为 00；
+//   ③ 进游戏后 —— +0x4C/+0x4E 的值重新生成。
+// 结论：只有「本进程内先见到全 0、之后重新出现非 0」之后再标定，读到的才是本局箱子；
+// 在①标定会拿到上一局坐标，在②标定必然读到全 0 —— 两种都不该用。
+// ============================================================
+static int   s_tblPrev = -1;            // 上一拍探针：-1 读不到 / 0 全零 / 1 有值
+static bool  s_tblZeroSeen = false;     // 本进程内是否见过全零（= 进过图/加载过）
+static DWORD s_tblZeroAt = 0;           // 最近一次「变全零」的时刻
+static DWORD s_tblNextTry = 0;          // 下次允许标定的时刻（失败后节流 20 秒）
+static int   s_tblRound = 0;            // 清零次数（= 第几局）
+static DWORD s_tblStart = 0;            // 首次观测时刻（用于超时提示）
+static int   s_tblNonZero = 0;          // 最近一次探针的非零 DWORD 数
+static bool  s_tblTimeoutWarned = false;
+
+static void GetCrateTblStatus(int* nz, int* round, int* state) {
+    if (nz)    *nz = s_tblNonZero;
+    if (round) *round = s_tblRound;
+    if (state) *state = s_tblPrev;
+}
+
+static void UpdateCrateTableTiming(int beatNo) {
+    if (g_cfg.calibMode == 1 || g_cfg.calibMode == 2) return;   // force 走扫描轮；off 完全不标
+
+    int nz = 0;
+    const int st = ProbeCrateTableBlock(&nz);
+    if (st < 0) return;                     // 读不到就先不动，下拍再看
+    s_tblNonZero = nz;
+    const DWORD now = GetTickCount();
+    if (!s_tblStart) s_tblStart = now;
+
+    char b[340];
+
+    if (st == 0) {
+        if (s_tblPrev != 0) {
+            ++s_tblRound;
+            g_calibDone = false;            // 新一局：允许重新标定
+            s_tblZeroSeen = true;
+            s_tblZeroAt = now;
+            s_tblNextTry = 0;
+            s_tblTimeoutWarned = false;
+            std::snprintf(b, sizeof(b),
+                          "tbl #%d: 箱表变成全零 → 加载中/未开局，第 %d 次清零，本局标定标记已复位",
+                          beatNo, s_tblRound);
+            RawLog(b);
+        }
+        s_tblPrev = 0;
+        return;
+    }
+
+    const bool firstVal = (s_tblPrev != 1);
+    s_tblPrev = 1;
+
+    if (!s_tblZeroSeen) {
+        if (firstVal) {
+            std::snprintf(b, sizeof(b),
+                          "tbl #%d: 箱表有值（非零 DWORD %d），但本次运行还没见过它清零 —— "
+                          "按实测这多半是上一局留在主菜单的残留值，不用来标定；进对局（加载会清零）后自动开始",
+                          beatNo, nz);
+            RawLog(b);
+        }
+        if (!s_tblTimeoutWarned && s_tblStart &&
+            (DWORD)(now - s_tblStart) > (DWORD)(g_cfg.calibWaitSec > 0 ? g_cfg.calibWaitSec : 900) * 1000u) {
+            s_tblTimeoutWarned = true;
+            RawLog("tbl: 等了很久仍未见到箱表清零。若你的对局加载时本来就不清零，"
+                   "把 [map] calibrate_mode 设 1，改回「按扫描拍直接标定」的旧行为");
+        }
+        return;
+    }
+
+    const DWORD waitMs = (DWORD)(g_cfg.calibDelayMs > 0 ? g_cfg.calibDelayMs : 0);
+    if (s_tblZeroAt && (now - s_tblZeroAt) < waitMs) return;   // 再等等，让箱子写完
+    if (s_tblNextTry && now < s_tblNextTry) return;            // 失败后节流
+
+    std::snprintf(b, sizeof(b),
+                  "tbl #%d: 清零后重新出现内容（非零 DWORD %d）→ 本局箱子已生成，开始标定",
+                  beatNo, nz);
+    RawLog(b);
+    AutoCalibrateCrateTable("清零后重新有值（本局首次）");
+    if (!g_calibDone) s_tblNextTry = now + 20000;              // 20 秒后再试，别每拍跑 6.8 万次读
+}
+
 static void AnalyzeCrateObjectArray() {
     if (g_hitN < 3) {
         RawLog("obj: 格坐标命中太少（<3），无法反推对象数组");
@@ -1270,6 +1531,8 @@ static int LogCrateCandidates() {
     ScanCrateCodePatterns();   // v0.9.22：直接搜箱子遍历代码的 8 字节特征（主力方案）
     ScanRegionsForHits();
     AnalyzeCrateObjectArray();   // v0.9.24：命中地址 -0x24 反推对象数组 base/stride
+    if (g_cfg.calibMode == 1)
+        AutoCalibrateCrateTable("force 模式：扫描轮内直接标定");   // v0.9.28：auto 模式改由箱表状态机触发
     int okCount = 0;
     char buf[420];
     std::snprintf(buf, sizeof(buf), "scan: 扫到 %d 个「像格坐标」的 DWORD，开始按 stride 聚类", g_hitN);
@@ -2070,6 +2333,14 @@ static void StepIfDue() {
             g_bot.timeouts, g_bot.issued, g_bot.patrols,
             drv == 0 ? "hook" : (drv == 1 ? "线程" : "无（hook 未调用且线程未起）"));
 
+        {
+            int tnz = 0, tno = 0, tst = -1;
+            GetCrateTblStatus(&tnz, &tno, &tst);
+            Log("tblstat #%d: 箱表=%s 非零DWORD=%d 第%d局 标定=%s", beatNo,
+                tst < 0 ? "读不到" : (tst == 0 ? "全零（加载中/未开局）" : "有值"),
+                tnz, tno, g_calibDone ? "已完成" : "未完成");
+        }
+
         // v0.9.3：hook 还活着吗、被走过几次。
         // 装上了但一直 0 次 → 这个 call 属「单位进出建筑/运输载具」的处理，
         // 框选坦克、按警戒键都不走它。那是 hook 点选错了，不是没装上。
@@ -2094,6 +2365,10 @@ static void StepIfDue() {
             Log("hookstat #%d: 目标=%08X %s，selfhook 调用 %ld 次，Syringe 回调 %ld 次", beatNo,
                 (unsigned)ta, st, (long)hits, (long)shits);
         }
+
+        // v0.9.28：箱表时机状态机 —— 只有「清零 → 重新有值」跃迁之后才标定，
+        // 避开主菜单里上一局留下的残留值（实测：进游戏前有值、进图加载全 00、进图后重新生成）。
+        UpdateCrateTableTiming(beatNo);
 
         // v0.9.20：首轮扫描提前到第 2 拍（约 20 秒）。
         // v0.9.19 实机日志只跑到第 11 拍（110 秒），而首轮定在第 20 拍（200 秒）——
@@ -2716,7 +2991,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.24 已进入 gamemd.exe 进程（反推对象数组 base/stride）");
+    RawLog("load: AutoCrateHook v0.9.28 已进入 gamemd.exe 进程（按箱表清零→有值跃迁决定标定时机）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
