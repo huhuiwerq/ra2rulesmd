@@ -5,7 +5,29 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+// 定义 REGISTERS 结构体，用于接收 Syringe 传入的寄存器快照
+struct REGISTERS {
+    uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi, eip;
 
+    uint32_t EAX() const { return eax; }
+    void EAX(uint32_t v) { eax = v; }
+    uint32_t ECX() const { return ecx; }
+    void ECX(uint32_t v) { ecx = v; }
+    uint32_t EDX() const { return edx; }
+    void EDX(uint32_t v) { edx = v; }
+    uint32_t EBX() const { return ebx; }
+    void EBX(uint32_t v) { ebx = v; }
+    uint32_t ESP() const { return esp; }
+    void ESP(uint32_t v) { esp = v; }
+    uint32_t EBP() const { return ebp; }
+    void EBP(uint32_t v) { ebp = v; }
+    uint32_t ESI() const { return esi; }
+    void ESI(uint32_t v) { esi = v; }
+    uint32_t EDI() const { return edi; }
+    void EDI(uint32_t v) { edi = v; }
+    uint32_t EIP() const { return eip; }
+    void EIP(uint32_t v) { eip = v; }
+};
 // ============================================================
 // 地址定义（基于你提供的 CE 截图）
 // ============================================================
