@@ -49,7 +49,7 @@ static void RawLog(const char* text) {
 // ============================================================
 // Hook 回调
 // ============================================================
-extern "C" __declspec(dllexport) DWORD __stdcall Probe_OnProcessSelection(void* R_ptr) {
+extern "C" __declspec(dllexport) DWORD __stdcall ATank_OnCrateLoop(REGISTERS* R)  {
     // 注意：你需要用 Ares/Syringe 的 REGISTERS 结构。
     // 如果没有头文件，这里为了编译通过，我们用偏移直接读。
     // 标准 Syringe REGISTERS: eax, ecx, edx, ebx, esp, ebp, esi, edi, eip (各占 4 字节)
