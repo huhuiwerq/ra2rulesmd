@@ -83,6 +83,10 @@ static void RawLog(const char* text) {
 // ============================================================
 // 4. Hook 回调函数
 // ============================================================
+
+// 强制导出无修饰名，这样 Syringe 的 GetProcAddress 才能找到它
+#pragma comment(linker, "/EXPORT:ATank_OnCrateLoop=_ATank_OnCrateLoop@4")
+
 extern "C" __declspec(dllexport) DWORD __stdcall ATank_OnCrateLoop(REGISTERS* R) {
     // 直接从 R 结构体中取出寄存器值（用于记录日志）
     uint32_t eax = R->EAX();
