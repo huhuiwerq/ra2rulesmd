@@ -1,39 +1,23 @@
-// AutoCrateHook.cpp  v0.9.32  —  红警2 自动捡宝箱 · Syringe 注入版
-// ============================================================
-//  ★ 版本标记：v0.9.32（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.32” 开头，
-//     且日志 calib 段出现「按脚本布局读一遍（stride 0x10, X@+0x0C, Y@+0x0E）」。
+// AutoCrateHook.cpp  v0.9.35  —  红警2 自动捡宝箱 · Syringe 注入版
+// ============================= ===============================
+//  ★ 版本标记：v0.9.35（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.35” 开头，
+//     且日志会出现「calib: 已切到 0x… ，重试读取」这种自动换基址后重试的行。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.32 改用 CE 脚本验证过的真实箱表布局（不再猜 stride/cell）
-//     用户用 CE 脚本能正确读出坐标：base = getAddress("gamemd.exe") + 0x47F940，
-//     stride 0x10，组内 +0x0C 是 X、+0x0E 是 Y（各 1 字节），数组以 FFFFFFFF 结尾。
-//     纠正一处误读：「9 格」不是上限 —— 9 只是那次测试放的箱子数，长度由终止标记决定。
-//     改动：ReadCratesByScriptLayout（逐组扫到 FFFFFFFF，4096 组自保）；
-//     ReadCrates 默认走它、失败不回退老路（老路会把随机内存当箱子）；
-//     基址改为「模块基址 + 0x47F940」，不再写死绝对地址；ini 新增 [map] table_layout；
-//     标定在 script 模式下不再遍历 24×12 组合，直接读一遍并核对 crate_count。
+//  v0.9.35 标定自动化：默认基址读不到就自己反查并重试
+//     AutoCalibrateCrateTable 现在先按脚本布局读一遍；失败且 find_table=1 时，
+//     自动调 FindCrateTableByTerminator(1) 全内存反查，把「连续合法组数最多」的
+//     候选写回 g_cfg.calibrateBase（只改内存、不改 ini），然后立刻重试读取。
+//     尊重手工值：calibrate_base 非 0 时一律不自动覆盖。
+//     注意：原先按 cand[candCnt-1] 取候选是错的 —— 那是最后一个，不等于最优。
 //
-//  v0.9.31 按 v0.9.30 实机日志（19:35:25，11 拍 / 104 秒）加普查与可配基址
-//     日志事实：tblstat #1~#7 是「未提交（RESERVE）」，19:36:29 之后变成「读不到」，
-//     全程没有 tbl 跃迁、没有 calib —— 说明 0x0087F940 这块在这份加壳进程里
-//     要么未提交、要么后来被释放，标定永远等不到条件。
-//     改动：① ScanImageCandidates 普查进程内全部 PE 映像，对「ImageBase=0x400000 且
-//     SizeOfImage≥1MB」的（= 壳解包出来的原版 gamemd）试算 base+0x47F940，
-//     报 State / 非零 DWORD，并给出该填的地址；② 新增 ini [map] calibrate_base，
-//     探针、标定、日志一律走 CrateTableBase()，不再写死 0x0087F940；
-//     ③ 探针细分 -1/-2(RESERVE)/-3(FREE)；④ tblstat 挪到状态机之后（原滞后一拍）；
-//     ⑤ 建议填写行改成 calibrate_base + 等价的 map_obj。
-//
-//  v0.9.30 按 v0.9.28 实机日志修三处（此前两处会把人带偏）
-//     ① 扫描命中自己：日志 `code: 命中 @ 0x7A025F80` 而本 DLL base=0x7A000000 ——
-//        kPat 那 8 字节存在本 DLL 的只读数据里，FindByteSeq 扫到了自己。
-//        加 IsSelfModuleAddress()，FindByteSeq / ScanRegionsForHits 都跳过自身映像。
-//     ② 探针分不清「未提交」与「全零」：0x0087F940 整块 State=RESERVE 时
-//        ProbeCrateTableBlock 只返回 -1，tblstat 一律写「读不到」，看不出还在主菜单。
-//        改为一律先 VirtualQuery：RESERVE→-2，tblstat 明写「未提交（还在主菜单/加载中）」。
-//     ③ hookstate 误判：0x004D9427 是 00 B6 69 01 00（壳的原始数据）也被写成
-//        「已被改写（hook 装上了）」。改成三态：原版 E8 / 我方 E9 / 其它（壳数据，别当装上了）。
+//  v0.9.34 清掉链表时代残留（用户按 4 条错误逐项核对后指出）
+//     读取逻辑本身 v0.9.32 起已是连续数组（stride 0x10 / X@+0x0C / Y@+0x0E / FFFFFFFF 结尾），
+//     但 struct Cfg 与 ini [game] 段里仍躺着「箱子链指针槽」那套死字段与死配置，
+//     最容易把人带偏：base=0x0087F940（写成指针槽）、next_off、cell_off=0x10、
+//     node_size=0x100、max_nodes、cell_mode —— 已全部删除（含 enum CellMode）。
+//     唯一还在用 g_cfg.base 的是「箱子链读取失败」那条日志文案，一并改成箱表/基址。
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -459,16 +443,13 @@ static bool SafeRead32(std::uint32_t addr, std::uint32_t* out) {
 // ============================================================
 
 enum Metric { kCheb = 0, kManhattan = 1, kEuclid = 2 };
-enum CellMode { kPacked = 0, kBytes = 1, kPair = 2 };
 
 struct Cfg {
-    // [game] 箱子链
-    std::uint32_t base = 0x0087F940;  // 箱子链指针槽（YR 1.001 社区值，务必标定）
-    int nextOff = 0;
-    int cellOff = 0x10;
-    CellMode cellMode = kPacked;
-    int nodeSize = 0x100;
-    int maxNodes = 512;
+    // v0.9.34：链表时代那一组字段（base / next_off / cell_off / cell_mode /
+    // node_size / max_nodes）已全部删除 —— 箱子不是链表，是连续数组：
+    //   基址 = 模块基址 + 0x47F940（[map] calibrate_base 可覆盖）
+    //   每组 0x10 字节，组内 +0x0C=X、+0x0E=Y（各 1 字节），以 FFFFFFFF 结尾
+    // 留着它们只会让人误以为还在走链表，而且 cell_off=0x10 这类旧值极易被误用。
 
     // [diag] 标定辅助（v0.3.20）：候选指针槽列表，心跳时逐槽打印原始 DWORD
     std::vector<std::uint32_t> diagSlots;
@@ -536,6 +517,8 @@ struct Cfg {
     // v0.9.32：箱子表布局。0=script（CE 脚本验证过的真实布局：stride 0x10、
     // X@+0x0C、Y@+0x0E、以 FFFFFFFF 结尾）；1=legacy（老的 MapClass 槽位猜偏移）。
     int tableLayout = 0;
+    // v0.9.33：是否在全内存按「表尾 FFFFFFFF」反查箱表基址（1=跑一次，默认开）
+    int findTable = 1;
     int calibMode = 0;                 // 0=auto（等跃迁，每局一次）1=force（旧行为：按扫描拍标定）2=off
     int calibDelayMs = 1500;           // 跃迁后再等多久才读（给箱子生成留时间）
     int calibWaitSec = 900;            // 等跃迁的上限秒数，超时只提示、不自动标定
@@ -623,13 +606,8 @@ static bool IniFlag(const char* sec, const char* key, bool def) {
 }
 
 static bool LoadCfg(Cfg& c) {
-    c.base = (std::uint32_t)IniNum("game", "base", (long)c.base);
-    c.nextOff = (int)IniNum("game", "next_off", c.nextOff);
-    c.cellOff = (int)IniNum("game", "cell_off", c.cellOff);
-    std::string cm = IniStr("game", "cell_mode", "packed");
-    c.cellMode = cm == "bytes" ? kBytes : (cm == "pair" ? kPair : kPacked);
-    c.nodeSize = (int)IniNum("game", "node_size", c.nodeSize);
-    c.maxNodes = (int)IniNum("game", "max_nodes", c.maxNodes);
+    // v0.9.34：[game] 段的 base / next_off / cell_off / cell_mode / node_size / max_nodes
+    // 已不再读取（箱表按连续数组读，配置在 [map]）。
 
     // [diag] slots = 0x0087F940,0x0087F8C0,...  —— 逗号/空格分隔，最多 8 个
     // 目的：把候选地址的原始值直接打到日志里，一眼看出哪个位置才像「指针槽」。
@@ -697,6 +675,7 @@ static bool LoadCfg(Cfg& c) {
     c.crateCount = (int)IniNum("map", "crate_count", c.crateCount);
     c.calibrateBase = (std::uint32_t)IniNum("map", "calibrate_base", (long)c.calibrateBase);
     c.tableLayout = (IniStr("map", "table_layout", "script") == "legacy") ? 1 : 0;
+    c.findTable = IniFlag("map", "find_table", c.findTable != 0) ? 1 : 0;
     c.calibMode = (int)IniNum("map", "calibrate_mode", c.calibMode);
     c.calibDelayMs = (int)IniNum("map", "calibrate_delay_ms", c.calibDelayMs);
     c.calibWaitSec = (int)IniNum("map", "calibrate_wait_sec", c.calibWaitSec);
@@ -769,7 +748,6 @@ static bool LoadCfg(Cfg& c) {
     c.maxLogLines = (int)IniNum("log", "max_lines", c.maxLogLines);
 
     if (c.radius < 0) c.radius = 0;
-    if (c.maxNodes < 1) c.maxNodes = 1;
     if (c.intervalSec < 0.05) c.intervalSec = 0.05;
     if (c.logPerSec < 0) c.logPerSec = 0;
     if (c.maxLogLines < 0) c.maxLogLines = 0;
@@ -1439,6 +1417,120 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
     return true;
 }
 
+// ============================================================
+// v0.9.33：按「表尾结构」反查箱表基址。
+// 用户 CE 脚本给出的布局：每组 0x10 字节，组内 +0x0C=X、+0x0E=Y（各 1 字节），
+// 数组以 FFFFFFFF 结尾。所以「一个 FFFFFFFF + 它前面 N 组连续的合法坐标」
+// 就是一块箱表；反向 DWORD 由 0x10 步长回推即可得到槽 0 的地址。
+// 这条路径不依赖任何模块基址 —— 壳把数据解密到匿名内存也能找到。
+// ============================================================
+static int g_findTableStage = 0;   // 0=没跑过 1=已跑过
+
+// v0.9.35：autoAdopt=1 时，找到候选就把「连续组数最多」的那个写回 g_cfg.calibrateBase
+// （只改本次运行的内存值，不动 ini），供调用方紧接着重试读取。
+static void FindCrateTableByTerminator(int autoAdopt) {
+    RawLog("find: 开始按「结尾 FFFFFFFF + 组距 0x10 + 组内 +0x0C/+0x0E」反查箱表");
+    static unsigned char buf[0x100000];
+    const std::uint32_t kTerm = 0xFFFFFFFFu;
+    const int kStride = 0x10;
+    const int kMinRun = 2;              // 至少 2 组合法坐标才认（只有 1 个箱子时改小这里）
+    const int kMaxBack = 256;           // 最多往回数 256 组
+    std::uint32_t cand[12];
+    int candRun[12];
+    int candCnt = 0;
+    long hits = 0;                      // FFFFFFFF 命中总数（含被否决的）
+    const DWORD t0 = GetTickCount();
+
+    std::uintptr_t addr = 0x00010000;
+    while (addr < 0x7FFF0000) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        const std::uintptr_t rb = (std::uintptr_t)mbi.BaseAddress;
+        const std::uintptr_t rs = (std::uintptr_t)mbi.RegionSize;
+        if (!rs) break;
+        const DWORD pr = mbi.Protect;
+        const bool readable = (mbi.State == MEM_COMMIT) &&
+            (pr & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+        const std::uintptr_t lim = rb + rs;
+        if (readable && rs <= 0x4000000 && !IsSelfModuleAddress((std::uint32_t)rb)) {
+            std::uintptr_t q = rb;
+            while (q + 4 <= lim) {
+                const std::size_t want = (std::size_t)((lim - q) > 0x100000u ? 0x100000u : (lim - q));
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)q, buf, want, &got) ||
+                    got < (SIZE_T)(kStride * kMinRun + 4)) {
+                    q += want ? want : 0x1000;
+                    continue;
+                }
+                for (std::size_t i = 0; i + 4 <= got; i += 4) {
+                    std::uint32_t v = 0;
+                    std::memcpy(&v, buf + i, 4);
+                    if (v != kTerm) continue;
+                    ++hits;
+                    const std::uint32_t p = (std::uint32_t)(q + i);
+                    // 往回数连续合法组
+                    int run = 0;
+                    for (int k = 1; k <= kMaxBack; ++k) {
+                        const std::uint32_t pa = (std::uint32_t)(p - (std::uint32_t)(k * kStride));
+                        std::uint32_t w = 0;
+                        if (!SafeRead32(pa + 0x0Cu, &w)) break;
+                        const int x = (int)(w & 0xFFu);
+                        const int y = (int)((w >> 16) & 0xFFu);
+                        if (x <= 0 || x >= g_mapW || y <= 0 || y >= g_mapH) break;
+                        ++run;
+                    }
+                    if (run < kMinRun) continue;
+                    const std::uint32_t base = (std::uint32_t)(p - (std::uint32_t)(run * kStride));
+                    bool dup = false;
+                    for (int n = 0; n < candCnt; ++n) if (cand[n] == base) { dup = true; break; }
+                    if (dup) continue;
+                    if (candCnt < 12) { cand[candCnt] = base; candRun[candCnt] = run; ++candCnt; }
+                }
+                q += got;
+            }
+        }
+        const std::uintptr_t nx = rb + rs;
+        if (nx <= addr) break;
+        addr = nx;
+    }
+
+    char b[420];
+    std::snprintf(b, sizeof(b), "find: 扫描完成，用时 %lu ms，遇到 FFFFFFFF %ld 处，候选 %d 个",
+                  (unsigned long)(GetTickCount() - t0), hits, candCnt);
+    RawLog(b);
+    for (int i = 0; i < candCnt; ++i) {
+        std::uint32_t w = 0;
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (SafeRead32(cand[i] + 0x0Cu, &w)) { x1 = (int)(w & 0xFFu); y1 = (int)((w >> 16) & 0xFFu); }
+        if (SafeRead32(cand[i] + (std::uint32_t)kStride + 0x0Cu, &w)) {
+            x2 = (int)(w & 0xFFu); y2 = (int)((w >> 16) & 0xFFu);
+        }
+        std::snprintf(b, sizeof(b),
+                      "find: #%d 基址=0x%08X 连续 %d 组 首两组=(%d,%d)(%d,%d) → 若真实就填 [map] calibrate_base=0x%08X",
+                      i + 1, (unsigned)cand[i], candRun[i], x1, y1, x2, y2, (unsigned)cand[i]);
+        RawLog(b);
+    }
+    if (!candCnt) {
+        RawLog("find: 没找到候选 —— 要么这块内存当时没提交（先进对局放箱子再试），"
+               "要么真实表里相邻槽不是紧凑排列（那就要靠 CE 给基址）");
+        return;
+    }
+    if (autoAdopt) {
+        // 选「连续合法组数最多」的那个；同样组数取先出现的（内存低地址优先）。
+        // 不能用 cand[candCnt-1] —— 那是最后一个候选，不等于最优。
+        int best = 0;
+        for (int i = 1; i < candCnt; ++i)
+            if (candRun[i] > candRun[best]) best = i;
+        g_cfg.calibrateBase = cand[best];
+        std::snprintf(b, sizeof(b),
+                      "find: 已自动采用最优候选 0x%08X（连续 %d 组、共 %d 个候选）作为 calibrate_base —— "
+                      "只对本次运行生效，不改 ini",
+                      (unsigned)g_cfg.calibrateBase, candRun[best], candCnt);
+        RawLog(b);
+    }
+}
+
 // v0.9.28：本局（一次「清零 → 重新有值」）是否已标定；箱表归零时由状态机复位。
 static bool g_calibDone = false;
 
@@ -1448,17 +1540,41 @@ static void AutoCalibrateCrateTable(const char* why) {
     // v0.9.32：布局已由 CE 脚本确定，不再遍历 stride × cell 去猜 ——
     // 直接按「stride 0x10 / X@+0x0C / Y@+0x0E / FFFFFFFF 结尾」读一遍并报结果。
     if (g_cfg.tableLayout == 0) {
-        g_calibDone = true;
         std::vector<Crate> t;
         std::string rs;
         char b[760];
-        const bool ok = ReadCratesByScriptLayout(t, rs);
+        bool ok = ReadCratesByScriptLayout(t, rs);
         std::snprintf(b, sizeof(b), "calib: 按脚本布局读一遍（stride 0x10, X@+0x0C, Y@+0x0E）→ %s",
                       ok ? "成功" : "失败");
         RawLog(b);
         std::snprintf(b, sizeof(b), "calib: %s", rs.c_str());
         RawLog(b);
-        if (!ok) return;
+
+        // v0.9.35：默认基址读不到时，自动全内存反查一次箱表，找到就接过来重试。
+        // 只在 calibrate_base 仍为 0（用户没手工指定）时才自动采纳，不覆盖手工值。
+        if (!ok && g_cfg.findTable && g_cfg.calibrateBase == 0) {
+            RawLog("calib: 默认基址读不到 → 自动触发全内存反查箱表（可能要几秒，日志会先出 find: 行）");
+            g_findTableStage = 0;                 // 允许重扫一次
+            FindCrateTableByTerminator(1);        // 1 = 找到就写回 g_cfg.calibrateBase
+            if (g_cfg.calibrateBase) {
+                std::snprintf(b, sizeof(b), "calib: 已切到 0x%08X，重试读取……",
+                              (unsigned)g_cfg.calibrateBase);
+                RawLog(b);
+                ok = ReadCratesByScriptLayout(t, rs);
+                std::snprintf(b, sizeof(b), "calib: 重试 → %s | %s",
+                              ok ? "成功" : "仍失败", rs.c_str());
+                RawLog(b);
+            } else {
+                RawLog("calib: 反查没有得到可用基址，保持原基址");
+            }
+        }
+
+        g_calibDone = true;                       // 每局只做一次，避免每拍重扫
+        if (!ok) {
+            std::snprintf(b, sizeof(b), "calib: 本局最终读不到 —— %s", rs.c_str());
+            RawLog(b);
+            return;
+        }
         const int want = g_cfg.crateCount;
         if (want > 0 && (int)t.size() != want) {
             std::snprintf(b, sizeof(b),
@@ -2229,7 +2345,7 @@ static void Tick() {
     std::vector<Crate> crates;
     std::string reason;
     if (!ReadCrates(crates, reason))
-        BeatOnce(&g_kick, "箱子链读取失败：%s（槽 0x%08X）", reason.c_str(), g_cfg.base);
+        BeatOnce(&g_kick, "箱表读取失败：%s（基址 0x%08X）", reason.c_str(), (unsigned)CrateTableBase());
 
     // 1) 已有目标：等它消失 / 超时拉黑 / 定期重发
     if (st.target.active) {
@@ -2638,6 +2754,9 @@ static void StepIfDue() {
 
         // v0.9.31：启动后先普查一次 PE 映像（判断壳是否把原版 gamemd 解包到了别处）。
         if (g_imgScanStage == 0) { ScanImageCandidates("启动后"); g_imgScanStage = 1; }
+
+        // v0.9.33：再按表尾结构反查一次箱表基址（不依赖模块基址，匿名内存也能找到）。
+        if (g_findTableStage == 0 && g_cfg.findTable) { FindCrateTableByTerminator(0); g_findTableStage = 1; }
 
         // v0.9.28：箱表时机状态机 —— 只有「清零 → 重新有值」跃迁之后才标定，
         // 避开主菜单里上一局留下的残留值（实测：进游戏前有值、进图加载全 00、进图后重新生成）。
@@ -3276,7 +3395,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.32 已进入 gamemd.exe 进程（按 CE 脚本布局读箱表：0x10/+0x0C/+0x0E，FFFFFFFF 结尾）");
+    RawLog("load: AutoCrateHook v0.9.35 已进入 gamemd.exe 进程（读不到就自动反查箱表并重试）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
