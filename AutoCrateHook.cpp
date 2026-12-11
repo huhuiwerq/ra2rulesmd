@@ -1,9 +1,17 @@
-// AutoCrateHook.cpp  v0.9.39  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.40  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.39（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.39” 开头，
-//     且日志读通箱表后一定会有「tbl-dump: 0x0087F940 | …」24 行 256 字节原始字节。
+//  ★ 版本标记：v0.9.40（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.40” 开头，
+//     且日志读通箱表后一定会有「tbl-dump: 0x0087F940 | …」16 行 256 字节原始字节。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
+//        局部变量也一样：声明必须在同一块的**使用之前**。v0.9.40 就是踩在这里
+//        —— v0.9.37 把 `char b[460]` 挪进 if 块并改名 b2，成功分支只剩 `sizeof(b)`。
+//
+//  v0.9.40 修 CI 的 C2065（1443/1446 行 'b' 未声明）
+//     v0.9.37 给 ReadCratesByScriptLayout 加「读失败清空 out」时，把函数开头的
+//     `char b[460];` 搬进了 if (termIdx < 0) 块里并改名 b2，于是 if 之后的成功分支
+//     仍在用 b，但那个作用域里没有 b。现在在成功分支补声明。
+//     教训：静态校验（括号/禁用符号/格式串）抓不到「变量作用域」这类错误，只有编译能抓。
 //
 //  v0.9.39 读通时无条件 hex dump 256 字节（v0.9.38 的 slot 行不够用）
 //     v0.9.38 的 slot 行是「按 out 里的组打」，而 out 只收 +0x0C 坐标合法的槽 ——
@@ -19,15 +27,6 @@
 //     其余是坐标恰好落在 0..511 的哨兵/空槽，只按「坐标合法」过滤筛不掉。
 //     现在：读通时把每组的 4 个 DWORD 全打出来（上限 96 组），用真实字节找出
 //     区分「真箱 / 空槽」的字段（多半是 +0x00 的对象指针或类型值）。
-//
-//  v0.9.37 布局取证 + 修「箱子 4096 个」的误导
-//     实测 v0.9.36 日志：0x0087F940 这次是「有值（非零 514）」，但按 stride 0x10
-//     读满 4096 组都没遇到 FFFFFFFF —— 说明「stride 0x10 + FFFFFFFF 结尾」这套 CE
-//     脚本布局在这台 Ares 3.0 上不成立；而读失败时已 push 进去的 4096 组仍被当成
-//     箱子显示出去（beat 行「箱子 4096 个」）。现在：① 读失败一律清空 out；
-//     ② 失败时把基址处前 8 组的 4 个 DWORD 逐行打印 + 256 字节 hex dump，
-//     用来反推真实 stride 与 X/Y 偏移；③ 候选试读失败时打印它读到的坐标（最多 32 组），
-//     可与地图上箱子的实际位置逐一对照，判断这个候选是真的还是垃圾。
 //
 //
 // ------------------------------------------------------------
@@ -1440,6 +1439,8 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
         DumpHex("tbl-dump", base, 256);
         return false;
     }
+    char b[460];    // v0.9.40：v0.9.37 把这个声明挪进了 if 块并改名 b2，成功分支只剩使用、
+                    // 没有声明，CI 直接报 C2065: 'b' undeclared identifier（1443/1446 行）
     std::snprintf(b, sizeof(b),
                   "脚本布局 stride=0x10 X@+0x0C Y@+0x0E | 基址 0x%08X | 有效 %d 组 | 终止于第 %d 组(0x%08X FFFFFFFF)",
                   (unsigned)base, (int)out.size(), termIdx, (unsigned)termAddr);
@@ -3546,7 +3547,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.39 已进入 gamemd.exe 进程（读通后无条件 tbl-dump 256 字节）");
+    RawLog("load: AutoCrateHook v0.9.40 已进入 gamemd.exe 进程（读通后无条件 tbl-dump 256 字节；修 C2065）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
