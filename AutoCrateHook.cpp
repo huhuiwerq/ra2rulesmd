@@ -1,35 +1,55 @@
-// AutoCrateHook.cpp  v0.9.44  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.49  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.44（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.44” 开头，
-//     且日志里会出现「箱表不可信：读到 N 组 ≠ crate_count=3」这类拦截行。
+//  ★ 版本标记：v0.9.49（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.49” 开头，
+//     且日志里会出现「crate[0] 0x… = 0x… -> (x,y)」这种读取行。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //        局部变量同理：声明必须在同一块的使用之前（v0.9.37 曾因此漏声明 b）。
 //
-//  v0.9.44 修「MCV 展开成基地就退游戏」（用户实机：装上才崩、不装就不崩）
-//     推断链路：0x0087F940 是线程栈，能一路「读出」4096 组的假坐标；v0.9.41/43
-//     每拍都会构造这么大的 vector、把假箱子当目标、往 blacklist 里塞地址 ——
-//     进程堆被搅碎。MCV 展开成基地要一次性分配大量对象，于是正好在那一步崩掉。
-//     三道闸：① 组数 > crate_slots(256) 直接判「不是箱表」并清空
-//     ② Tick 里 crate_count 不符就本拍完全不动作（不选目标、不拉黑）
-//     ③ blacklist 上限 2048；dump 节流到每 10 次一次（原来每拍 16 行）
+//  v0.9.49 坐标位置定案：在 +0x0D / +0x0F 这两个字节，不在项首
+//     用户 CE 实证（01:39）：0x0087F940 的「第 13、15 个字节」就是 X 与 Y，字节值是
+//     0F 与 10，即 X=15、Y=16。移位写法：X = (w >> 8) & 0xFF、Y = (w >> 24) & 0xFF，
+//     其中 w = DWORD @ 项内 +0x0C。项首那 4 字节（`15 13 0A 0D`）与坐标无关。
+//     两版错误一并撤回：① 旧脚本取 +0x0C/+0x0E 的**低**字节（那两位恒为 0，所以永远读不到）；
+//     ② v0.9.48 把项首 4 字节当坐标。现在 [map] xy_shift 可选 8（默认）/ 0（旧取法），
+//     xy_swap 仍可对调 X/Y。
 //
-//  v0.9.43 判断「在选图/菜单」还是「已进对局」，并把反查挡在局外
-//     加壳后 ScenarioClass / GameMode 那套社区偏移全失效，没法直接读「当前界面」。
-//     这里用三条依据按可靠性排序：① [ingame] mode=always（不判断）② 热键手动标记
-//     （默认 F9，只 GetAsyncKeyState 读状态，不模拟输入）③ 坦克位置可读 / hook 回过单位。
-//     日志只在状态翻转时打一行 ingame:，不刷屏；反查改为仅在对局内进行 ——
-//     之前主菜单期扫出的 12 个候选（0x000100EC 之类）就是因为没这层判断。
+//  v0.9.48 箱表定案：坐标在项首 4 字节，stride 0x10，FFFFFFF 收尾
+//     用户 CE 实证（0x0087F940）：该处 `15 13` 即 X/Y；刚进对局时前 4 字节是 00000000，
+//     每刷新一次才被写进来。量出来的三组正好对上地图上的三个箱子：
+//       0x0087F940 = 0x0D0A1315 -> (0x15,0x13) = (21,19)
+//       0x0087F950 = 0x0000DBB9 -> (0xB9,0xDB) = (185,219)
+//       0x0087F960 = 0x0000DCF7 -> (0xF7,0xDC) = (247,220)
+//       0x0087F970 = FFFFFFFF    -> 终止
+//     所以旧版按 +0x0C/+0x0E 解坐标是错的（历史上 (1,0) 这种假格就来自这里），
+//     本版改为 X = tag 低字节、Y = 次低字节，tag==0 视为空槽跳过；[map] xy_swap 兜底对调。
+//     [map] table_layout 默认回到 script（0），array（指针数组）保留可切。
 //
-//  v0.9.42 基址改用 GetModuleHandleA("gamemd.exe")，去掉硬编码地址
-//     用户要求：DLL 里通过模块名取基址，不写死地址。已改三处：
-//     ① 新增 ModuleBaseByName()：先 GetModuleHandleA("gamemd.exe")，取不到才回退主模块
-//     ② CrateTableScriptBase() 走它，并在首次解析时打一行 base: 日志（byName / 主模块 /
-//        最终基址三者并列），以后不用再猜「0x0087F940 到底是不是模块基址 + 0x47F940」
-//     ③ PE 头 ImageBase 由 ReadPeImageBase() 运行时读，不再写死 0x00400000
-//
-//
-// ------------------------------------------------------------
+//  v0.9.47 把 0x47F940 这条线重新捡回来（并纠正「它是线程栈」的旧判断）
+//     用户 CE 图（0x0087F940 的访问点）：页面标注「保护:读/写 AllocationBase=00400000
+//     基址=0087F000 长度=23000 模块=gamemd.exe」—— 这块是 gamemd.exe 映像里的数据区，
+//     线程栈不会挂在模块映像上，所以 v0.9.44 起「0x0087F940 是栈」的定性作废。
+//     结构证据：0x004A18C0 起三条 mov 写 [ecx]/[ecx+4]/[ecx+8]，紧跟
+//     0x004A18C8 mov eax,[esi] / 0x004A18CA cmp eax,-1 / jne —— 以 FFFFFFFF 终止的填充循环；
+//     0x0056BC1C mov edx,[esi] 被访问 14607 次，是帧循环里的高频读。
+//     所以「stride 0x10、+0x0C=X、+0x0E=Y、以 FFFFFFFF 收尾」的脚本布局要再验一次，
+//     不能因为一次误判就丢掉。本版加 DumpTableProbe()：与 table_layout 无关，
+//     每 20 拍把「模块基址 + 0x47F940」起 256 字节落成 tbl-probe 行（[map] dump_table 可关）。
+//     另记一条判据：**「读得到 4096 组」不等于它是箱表** —— .data 与栈都可读，
+//     真正能区分的是终止标记位置与坐标是否落在地图内。
+////  v0.9.46 先把「这 15 个候选各自是什么」看清，不再假设数量字段就是箱数
+//     CE 实证（用户 00:58 截图）：0x00A83CA8 可读、值 = 0x0F（15），而地图上只有 3 个箱子 ——
+//     说明指针数组里混着非箱子对象，或数量字段本身不是箱数。先前「15 组全当箱子」会拿
+//     12 个假目标去指挥坦克。本版两处改动：
+//       ① 逐项 dump：指针 p、+0x24/+0x26 原始值、解析出的坐标、+0x64，
+//          按 cand[i] 打日志（每 20 次读取一轮；[map] dump_candidates 可关）
+//       ② 「箱数 ≠ crate_count」由「本拍完全不动作」降级为「只警告仍继续」，
+//          硬闸只留「> 256 组不动作」，防 v0.9.44 的堆被搅碎重演
+//     同一截图还给出一条更要紧的结论：该页显示「保护:读/写 AllocationBase=00400000
+//     基址=00A83000 长度=E000 模块=gamemd.exe」—— 运行时 gamemd.exe 映像实际覆盖到
+//     0x00A91000 以上，远大于壳 PE 头里报的 SizeOfImage=0x57000。所以「壳把映像压小、
+//     原版 RVA 全失效」的旧判断作废：0x683C9C / 0x683CA8 这类原版 RVA 是有效的。
+//// ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
 //
 //  实机已知（2026-12-08/09 日志 + CE）：
@@ -549,15 +569,28 @@ struct Cfg {
     int crateCellOff = 0x0C;           // 槽内格坐标偏移（u32 低 16 位 x、高 16 位 y）
     int crateSlots = 0x100;            // 槽位个数
     int crateCount = 0;                // v0.9.27：已知宝箱数量（0=未知），标定时优先匹配该数量
+    // v0.9.46：候选 dump。CE 实测数量字段是 15 而地图上只有 3 个箱子，说明指针数组里
+    // 混着非箱子对象；把每项的指针、原始字段、解析坐标全打出来，由坐标自己分辨谁是真箱。
+    int dumpCandidates = 1;            // 1=每 20 次读取 dump 一轮 cand[i]，0=不打
+    // v0.9.47：与 table_layout 无关，节流把「模块基址 + 0x47F940」的原始字节落成 tbl-probe。
+    // 用户 CE 图证明那块属于 gamemd.exe 映像（AllocationBase=0x00400000、读/写、长 0x23000），
+    // 不是线程栈，所以脚本布局（stride 0x10 / +0x0C=X / +0x0E=Y）值得再验一次。
+    int dumpTable = 1;                 // 1=每 20 拍打一次 tbl-probe，0=不打
+    // v0.9.48：坐标在项首 4 字节（低字节 X、次低字节 Y）。万一这份 exe 的顺序是反的，
+    // 把 xy_swap 置 1 即可对调，不必改代码重新编译。
+    // v0.9.49：坐标取 +0x0C 起 4 字节里的第几对字节 —— 8=高字节对（默认，用户实证），
+    // 0=低字节对（旧脚本的取法，那两位恒为 0，所以一直读不到）。
+    int xyShift = 8;                   // 8 / 0，只允许这两个值
+    int xySwap = 0;                    // 0=低字节是 X，1=低字节是 Y
     // v0.9.28：标定时机。实测「主菜单保留上一局的值 / 进图加载时箱表清零 / 进图后箱子才重新生成」，
     // 所以默认只等「清零 → 重新有值」这次跃迁之后再标定。
     // v0.9.31：标定/探针用的「箱表槽 0 坐标字段」绝对地址。0 = 用内置的 0x0087F940。
     // 加壳版里 0x0087F940 可能整块未提交（实机日志 v0.9.30：先是 RESERVE、后来读失败），
     // 而壳可能把原版 gamemd 解包到别的基址 —— 那时把这个值改成普查给出的候选地址即可。
     std::uint32_t calibrateBase = 0;
-    // v0.9.32：箱子表布局。0=script（CE 脚本验证过的真实布局：stride 0x10、
-    // X@+0x0C、Y@+0x0E、以 FFFFFFFF 结尾）；1=legacy（老的 MapClass 槽位猜偏移）。
-    int tableLayout = 0;
+    // v0.9.48：默认回到 0=script —— 用户 CE 实证 0x87F940 处 stride 0x10、3 组、坐标在项首、
+    // FFFFFFFF 收尾，与地图上 3 个箱子完全对上。2=array 保留可切。
+    int tableLayout = 0;               // 0=script（默认），2=array（指针数组），1=legacy
     // v0.9.33：是否在全内存按「表尾 FFFFFFFF」反查箱表基址（1=跑一次，默认开）
     int findTable = 1;
     // v0.9.36：反查改成轮次制 —— 每 20 秒扫一轮并试读，直到采纳成功或超时。
@@ -719,8 +752,15 @@ static bool LoadCfg(Cfg& c) {
     c.crateCellOff = (int)IniNum("map", "crate_cell_off", c.crateCellOff);
     c.crateSlots = (int)IniNum("map", "crate_slots", c.crateSlots);
     c.crateCount = (int)IniNum("map", "crate_count", c.crateCount);
+    c.dumpCandidates = (int)IniNum("map", "dump_candidates", c.dumpCandidates);
+    c.dumpTable = (int)IniNum("map", "dump_table", c.dumpTable);
+    c.xyShift = (int)IniNum("map", "xy_shift", c.xyShift);
+    c.xySwap = (int)IniNum("map", "xy_swap", c.xySwap);
     c.calibrateBase = (std::uint32_t)IniNum("map", "calibrate_base", (long)c.calibrateBase);
-    c.tableLayout = (IniStr("map", "table_layout", "script") == "legacy") ? 1 : 0;
+    {
+        const std::string tl = IniStr("map", "table_layout", "script");
+        c.tableLayout = (tl == "array") ? 2 : ((tl == "legacy") ? 1 : ((tl == "script") ? 0 : 2));
+    }
     c.findTable = IniFlag("map", "find_table", c.findTable != 0) ? 1 : 0;
     c.findWaitSec = (int)IniNum("map", "find_wait_sec", c.findWaitSec);
     {
@@ -1458,6 +1498,10 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
     const int kMaxSlots = 4096;            // 安全上限：正常几百组内就会撞到终止标记
     std::uint32_t termAddr = 0;
     int termIdx = -1, nRead = 0;
+    // v0.9.48：每 20 次读打一轮 crate[i] 行，便于把读出的坐标和地图上的箱子逐个对。
+    static volatile LONG s_slotKick = 0;
+    const bool wantDump = (g_cfg.dumpCandidates > 0) &&
+                          (((InterlockedIncrement(&s_slotKick)) % 20) == 0);
 
     for (int i = 0; i < kMaxSlots; ++i) {
         const std::uint32_t p = base + (std::uint32_t)i * kStride;
@@ -1465,11 +1509,18 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
         if (!SafeRead32(p, &tag)) { reason = "组内 4 字节读不到（基址可能无效）"; return false; }
         ++nRead;
         if (tag == 0xFFFFFFFFu) { termAddr = p; termIdx = i; break; }
-        // +0x0C 起读 4 字节：低字节 = X(+0x0C)，第 3 字节 = Y(+0x0E)
+        // v0.9.49：坐标不在项首，而在 +0x0C 起那 4 字节的第 2、第 4 个字节 —— 用户 CE 实证：
+        // 0x0087F940 的「第 13、15 个字节」（项内 +0x0D、+0x0F）是 0x0F 与 0x10，即 X=15、Y=16。
+        // 移位写法：X = (w >> 8) & 0xFF、Y = (w >> 24) & 0xFF。旧脚本取 +0x0C/+0x0E 的低字节
+        // 行不通（那两位恒为 0）；v0.9.48 把项首 4 字节当坐标也是错的，两版都已撤回。
+        if (tag == 0) continue;
         std::uint32_t w = 0;
         if (!SafeRead32(p + 0x0Cu, &w)) continue;
-        const int xb = (int)(w & 0xFFu);
-        const int yb = (int)((w >> 16) & 0xFFu);
+        if (w == 0) continue;                       // 坐标区全 0 = 这项还没写进坐标
+        const int sh = (g_cfg.xyShift >= 0 && g_cfg.xyShift <= 24) ? g_cfg.xyShift : 8;
+        int xb = (int)((w >> sh) & 0xFFu);
+        int yb = (int)((w >> (sh + 16)) & 0xFFu);
+        if (g_cfg.xySwap) { const int t = xb; xb = yb; yb = t; }
         if (xb == 0xFF || yb == 0xFF) continue;        // 与 CE 脚本相同的过滤
         const Pos q(xb, yb);
         if (!ValidXy(q)) continue;
@@ -1477,6 +1528,12 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
         c.addr = p;
         c.cell = XyCell(xb, yb);
         out.push_back(c);
+        if (wantDump) {
+            char cd[160];
+            std::snprintf(cd, sizeof(cd), "crate[%d] 0x%08X = 0x%08X (+0C=%08X) -> (%d,%d)",
+                          i, (unsigned)p, (unsigned)tag, (unsigned)w, xb, yb);
+            RawLog(cd);
+        }
     }
 
     if (termIdx < 0) {
@@ -1495,9 +1552,9 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
                 !SafeRead32(pg + 8u, &w2) || !SafeRead32(pg + 0x0Cu, &w3)) break;
             char gb[300];
             std::snprintf(gb, sizeof(gb),
-                          "slot %d: 0x%08X = %08X %08X %08X %08X | 若按 +0x0C 解读 = (%d,%d)",
+                          "slot %d: 0x%08X = %08X %08X %08X %08X | 按 +0x0C 高字节 = (%d,%d)",
                           g, (unsigned)pg, (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
-                          (int)(w3 & 0xFFu), (int)((w3 >> 16) & 0xFFu));
+                          (int)((w3 >> 8) & 0xFFu), (int)((w3 >> 24) & 0xFFu));
             RawLog(gb);
         }
         DumpHex("tbl-dump", dumpBase, 256);
@@ -1519,7 +1576,7 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
     char b[460];    // v0.9.40：v0.9.37 把这个声明挪进了 if 块并改名 b2，成功分支只剩使用、
                     // 没有声明，CI 直接报 C2065: 'b' undeclared identifier（1443/1446 行）
     std::snprintf(b, sizeof(b),
-                  "脚本布局 stride=0x10 X@+0x0C Y@+0x0E | 基址 0x%08X | 有效 %d 组 | 终止于第 %d 组(0x%08X FFFFFFFF)",
+                  "脚本布局 stride=0x10 X@+0x00 Y@+0x01 | 基址 0x%08X | 有效 %d 组 | 终止于第 %d 组(0x%08X FFFFFFFF)",
                   (unsigned)base, (int)out.size(), termIdx, (unsigned)termAddr);
     reason = b;
     // v0.9.38：读通了也要打全组原始字节。实测 61 组里只有 3 个是真箱子，
@@ -1535,7 +1592,7 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
             std::snprintf(gb, sizeof(gb),
                           "slot %d: 0x%08X = %08X %08X %08X %08X | (%d,%d)",
                           i, (unsigned)p, (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
-                          (int)(w3 & 0xFFu), (int)((w3 >> 16) & 0xFFu));
+                          (int)((w3 >> 8) & 0xFFu), (int)((w3 >> 24) & 0xFFu));
             RawLog(gb);
         }
         if ((int)out.size() > gShow) {
@@ -2340,10 +2397,122 @@ static bool ReadCratesFromMap(std::vector<Crate>& out, std::string& reason) {
     return true;
 }
 
+// v0.9.45：按 CE 反汇编实证的「指针数组」读箱表 —— 这是真正的结构。
+// 依据（用户 CE 截图，gamemd.exe+1117D5 起的箱子遍历函数）：
+//     A1 A83CA800   mov eax,[0x00A83CA8]    ; 数量 = [模块基址 + 0x683CA8]
+//     A1 9C3CA800   mov eax,[0x00A83C9C]    ; 数组基址 = [模块基址 + 0x683C9C]
+//     8B 34 98      mov esi,[eax+ebx*4]     ; 元素 4 字节，是指向箱子对象的指针
+//     8D 56 24      lea edx,[esi+24]        ; 对象 +0x24 处（与历史断点的 X@+0x24 吻合）
+//     8D 4E 64      lea ecx,[esi+64]        ; 对象 +0x64 处（另一个待识别字段）
+// 与 0x0087F940 完全不是一回事 —— 那个是线程栈，这个才是数组。基址照样用模块名取，
+// 不写死绝对地址；0x683C9C / 0x683CA8 只是 exe 内部的 RVA。
+static bool ReadCratesByPointerArray(std::vector<Crate>& out, std::string& reason) {
+    out.clear();
+    const std::uint32_t mod = ModuleBaseByName("gamemd.exe");
+    char b[320];
+    if (!mod) { reason = "gamemd.exe 基址取不到"; return false; }
+    const std::uint32_t arrBase = mod + 0x683C9Cu;
+    const std::uint32_t cntAddr = mod + 0x683CA8u;
+
+    std::uint32_t cnt = 0;
+    if (!SafeRead32(cntAddr, &cnt)) {
+        std::snprintf(b, sizeof(b), "数量读不到（0x%08X）—— 该页可能未提交", (unsigned)cntAddr);
+        reason = b;
+        return false;
+    }
+    if (cnt == 0) { reason = "数量为 0（箱子还没生成，或不在对局内）"; return false; }
+    if (cnt > 4096) {
+        std::snprintf(b, sizeof(b), "数量异常 %u（>4096）—— 地址可能不对", (unsigned)cnt);
+        reason = b;
+        return false;
+    }
+    std::uint32_t arr = 0;
+    if (!SafeRead32(arrBase, &arr) || !arr) {
+        std::snprintf(b, sizeof(b), "数组基址读不到（0x%08X，值为 0x%08X）",
+                      (unsigned)arrBase, (unsigned)arr);
+        reason = b;
+        return false;
+    }
+
+    int bad = 0;
+    // v0.9.46：候选 dump。数量字段不一定等于箱数，数组里可能混着别的对象 —— 把每项的
+    // 指针、+0x24/+0x26 原始值、解析坐标、+0x64 全打出来，靠坐标是否落在合理范围分辨。
+    // 节流：每 20 次读取打一轮，避免每拍刷屏（[map] dump_candidates=0 可关）。
+    static volatile LONG s_dumpKick = 0;
+    const bool wantDump = (g_cfg.dumpCandidates > 0) &&
+                          (((InterlockedIncrement(&s_dumpKick)) % 20) == 0);
+    for (std::uint32_t i = 0; i < cnt && i < 4096u; ++i) {
+        std::uint32_t p = 0;
+        if (!SafeRead32(arr + i * 4u, &p) || !p) {
+            ++bad;
+            if (wantDump) {
+                char d[128];
+                std::snprintf(d, sizeof(d), "cand[%u] 指针读失败 槽=0x%08X 值=0x%08X",
+                              (unsigned)i, (unsigned)(arr + i * 4u), (unsigned)p);
+                RawLog(d);
+            }
+            continue;
+        }
+        std::uint32_t xw = 0, yw = 0;
+        if (!SafeRead32(p + 0x24u, &xw) || !SafeRead32(p + 0x26u, &yw)) {
+            ++bad;
+            if (wantDump) {
+                char d[140];
+                std::snprintf(d, sizeof(d), "cand[%u] 坐标读失败 p=0x%08X +24=0x%08X +26=0x%08X",
+                              (unsigned)i, (unsigned)p, (unsigned)xw, (unsigned)yw);
+                RawLog(d);
+            }
+            continue;
+        }
+        int x = (int)(xw & 0xFFFFu);
+        int y = (int)(yw & 0xFFFFu);
+        if (!ValidXy(Pos(x, y))) {
+            // 兼容「movsx 按单字节读」的形态：+0x24 低字节 = X，+0x26 低字节 = Y
+            const int xb = (int)(xw & 0xFFu);
+            const int yb = (int)(yw & 0xFFu);
+            if (ValidXy(Pos(xb, yb))) { x = xb; y = yb; }
+            else { ++bad; continue; }
+        }
+        if (wantDump) {
+            std::uint32_t w64 = 0;
+            SafeRead32(p + 0x64u, &w64);
+            char d[160];
+            std::snprintf(d, sizeof(d), "cand[%u] p=0x%08X +24=0x%08X -> (%d,%d) +64=0x%08X",
+                          (unsigned)i, (unsigned)p, (unsigned)xw, x, y, (unsigned)w64);
+            RawLog(d);
+        }
+        Crate c;
+        c.addr = p;
+        c.cell = XyCell(x, y);
+        out.push_back(c);
+    }
+
+    std::snprintf(b, sizeof(b),
+                  "指针数组 基址 0x%08X（数量字段 0x%08X=%u）| 读成 %d 个、跳过 %d 个",
+                  (unsigned)arr, (unsigned)cntAddr, (unsigned)cnt, (int)out.size(), bad);
+    reason = b;
+    return true;
+}
+
+// v0.9.47：不管 table_layout 走哪条路，都节流落一份「模块基址 + 0x47F940」的原始字节。
+static void DumpTableProbe() {
+    if (!g_cfg.dumpTable) return;
+    static volatile LONG s_kick = 0;
+    const LONG k = InterlockedIncrement(&s_kick);
+    if (k != 1 && (k % 20) != 0) return;
+    const std::uint32_t b = CrateTableScriptBase();
+    if (!b) return;
+    DumpHex("tbl-probe", b, 256);
+}
+
 static bool ReadCrates(std::vector<Crate>& out, std::string& reason) {
     out.clear();
+    DumpTableProbe();   // v0.9.47：先落一份 0x47F940 原始字节，再按布局读箱
     // v0.9.32：默认走 CE 脚本验证过的真实布局。老路径（MapClass 猜偏移）会把随机内存
     // 当箱子（历史日志里的 (1,0) 就是这么来的），所以失败时不再回退，只如实报原因。
+    if (g_cfg.tableLayout == 2) {
+        return ReadCratesByPointerArray(out, reason);
+    }
     if (g_cfg.tableLayout == 0) {
         return ReadCratesByScriptLayout(out, reason);
     }
@@ -2612,10 +2781,16 @@ static void Tick() {
     // 实测 0x0087F940 是线程栈，能「读出」61 组垃圾坐标；不拦住的话每拍都会
     // 把它们当目标、往 blacklist 里塞，同时反复构造/销毁 4096 元素的 vector ——
     // 堆被搅碎，而 MCV 展开成基地恰好要一次分配大量对象，于是在那一步崩掉。
+    // v0.9.46：数量字段可能大于真箱数（CE 实测 15 vs 地图上 3 个），所以「不等 crate_count」
+    // 从「本拍完全不动作」降级为「只警告一次仍继续」。硬闸只留一条：>256 组不动作，
+    // 防止重演 v0.9.44 那种「几千组假目标把堆搅碎、MCV 展开时崩」的老问题。
     if (g_cfg.crateCount > 0 && (int)crates.size() != g_cfg.crateCount) {
         static volatile LONG s_cntKick = 0;
-        BeatOnce(&s_cntKick, "箱表不可信：读到 %d 组 ≠ crate_count=%d（基址 0x%08X）→ 本拍不动作",
+        BeatOnce(&s_cntKick, "箱数 %d ≠ crate_count=%d（基址 0x%08X）→ 照常尝试，候选见 cand[] 行",
                  (int)crates.size(), g_cfg.crateCount, (unsigned)CrateTableBase());
+    }
+    if ((int)crates.size() > 256) {
+        BeatOnce(&g_kick, "箱数 %d > 256，判为非箱表 → 本拍不动作", (int)crates.size());
         return;
     }
 
@@ -3700,7 +3875,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.44 已进入 gamemd.exe 进程（箱表不可信就不动作，防 MCV 展开时崩）");
+    RawLog("load: AutoCrateHook v0.9.49 已进入 gamemd.exe 进程（箱表 0x47F940：坐标在 +0x0D/+0x0F，stride 0x10 + FFFFFFFF 收尾）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
