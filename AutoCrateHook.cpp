@@ -1,32 +1,32 @@
-// AutoCrateHook.cpp  v0.9.40  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.44  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.40（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.40” 开头，
-//     且日志读通箱表后一定会有「tbl-dump: 0x0087F940 | …」16 行 256 字节原始字节。
+//  ★ 版本标记：v0.9.44（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.44” 开头，
+//     且日志里会出现「箱表不可信：读到 N 组 ≠ crate_count=3」这类拦截行。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
-//        局部变量也一样：声明必须在同一块的**使用之前**。v0.9.40 就是踩在这里
-//        —— v0.9.37 把 `char b[460]` 挪进 if 块并改名 b2，成功分支只剩 `sizeof(b)`。
+//        局部变量同理：声明必须在同一块的使用之前（v0.9.37 曾因此漏声明 b）。
 //
-//  v0.9.40 修 CI 的 C2065（1443/1446 行 'b' 未声明）
-//     v0.9.37 给 ReadCratesByScriptLayout 加「读失败清空 out」时，把函数开头的
-//     `char b[460];` 搬进了 if (termIdx < 0) 块里并改名 b2，于是 if 之后的成功分支
-//     仍在用 b，但那个作用域里没有 b。现在在成功分支补声明。
-//     教训：静态校验（括号/禁用符号/格式串）抓不到「变量作用域」这类错误，只有编译能抓。
+//  v0.9.44 修「MCV 展开成基地就退游戏」（用户实机：装上才崩、不装就不崩）
+//     推断链路：0x0087F940 是线程栈，能一路「读出」4096 组的假坐标；v0.9.41/43
+//     每拍都会构造这么大的 vector、把假箱子当目标、往 blacklist 里塞地址 ——
+//     进程堆被搅碎。MCV 展开成基地要一次性分配大量对象，于是正好在那一步崩掉。
+//     三道闸：① 组数 > crate_slots(256) 直接判「不是箱表」并清空
+//     ② Tick 里 crate_count 不符就本拍完全不动作（不选目标、不拉黑）
+//     ③ blacklist 上限 2048；dump 节流到每 10 次一次（原来每拍 16 行）
 //
-//  v0.9.39 读通时无条件 hex dump 256 字节（v0.9.38 的 slot 行不够用）
-//     v0.9.38 的 slot 行是「按 out 里的组打」，而 out 只收 +0x0C 坐标合法的槽 ——
-//     若 0x0087F940 / 0x0087F950 / 0x0087F960 的 +0x0C 是 0 或 0xFFFF 就会被跳过，
-//     正好漏掉最需要看清的几组（diag-slot 已显示 0x0087F940 首个 DWORD = 0）。
-//     现在：读通后直接 DumpHex("tbl-dump", base, 256)，0x0087F940~0x0087F98F
-//     共 16 组、每组 16 字节全部落地，不受任何坐标过滤影响。
+//  v0.9.43 判断「在选图/菜单」还是「已进对局」，并把反查挡在局外
+//     加壳后 ScenarioClass / GameMode 那套社区偏移全失效，没法直接读「当前界面」。
+//     这里用三条依据按可靠性排序：① [ingame] mode=always（不判断）② 热键手动标记
+//     （默认 F9，只 GetAsyncKeyState 读状态，不模拟输入）③ 坦克位置可读 / hook 回过单位。
+//     日志只在状态翻转时打一行 ingame:，不刷屏；反查改为仅在对局内进行 ——
+//     之前主菜单期扫出的 12 个候选（0x000100EC 之类）就是因为没这层判断。
 //
-//  v0.9.38 读通也要全组 dump（实测 0x0087F940 已能读通：61 组、终止于 0x0087FD10）
-//     21:01:47 日志：beat 显示「有效 61 组 | 终止于第 61 组(0x0087FD10 FFFFFFFF)」，
-//     61*0x10 = 0x3D0，0x0087F940+0x3D0 = 0x0087FD10 —— 基址、stride、终止符全对，
-//     说明箱表本来就找对了；问题是 61 组里只有 3 个是真箱子（用户已确认地图 3 个），
-//     其余是坐标恰好落在 0..511 的哨兵/空槽，只按「坐标合法」过滤筛不掉。
-//     现在：读通时把每组的 4 个 DWORD 全打出来（上限 96 组），用真实字节找出
-//     区分「真箱 / 空槽」的字段（多半是 +0x00 的对象指针或类型值）。
+//  v0.9.42 基址改用 GetModuleHandleA("gamemd.exe")，去掉硬编码地址
+//     用户要求：DLL 里通过模块名取基址，不写死地址。已改三处：
+//     ① 新增 ModuleBaseByName()：先 GetModuleHandleA("gamemd.exe")，取不到才回退主模块
+//     ② CrateTableScriptBase() 走它，并在首次解析时打一行 base: 日志（byName / 主模块 /
+//        最终基址三者并列），以后不用再猜「0x0087F940 到底是不是模块基址 + 0x47F940」
+//     ③ PE 头 ImageBase 由 ReadPeImageBase() 运行时读，不再写死 0x00400000
 //
 //
 // ------------------------------------------------------------
@@ -145,6 +145,10 @@ static volatile LONG g_guardUnit = 0;      // 触发警戒的单位对象地址�
 static volatile LONG g_hookUnit = 0;        // hook 最近见过的单位地址
 static volatile LONG g_syringeHits = 0;     // AutoCrate_Tick 被调用次数
 static volatile LONG g_hookSeen = 0;        // v0.9.10：回调交出单位的次数（线程侧采样用）
+// v0.9.43：是否已进入对局。1 = 用户按热键手动标记过（再按一次取消）。
+// 这是最可靠的判据 —— 加壳后 ScenarioClass / GameMode 那套社区偏移全失效，
+// 纯内存自动判断只能靠「坦克位置可读」或「hook 见过单位」这两个间接信号。
+static volatile LONG g_ingameManual = 0;
 
 // 当前要操作的坦克地址：优先用 hook 给的警戒单位，其次才用 ini 里手填的。
 // v0.6.2：这里只留声明 —— 实现要读 g_cfg，而 g_cfg 定义在后面（Cfg 结构之后）。
@@ -354,11 +358,36 @@ static std::uint32_t Reb(std::uint32_t a) {
 //   真实地址有原版字节 → 结论：把 .inj 那一行改成 base+RVA
 // v0.8.4：顺带把 delta 写入 g_addrDelta（若 EnsureRebase 尚未算过），
 //         并把 map_obj 换算后的地址一起打出来 —— 一次实机就能同时验证 hook 与箱位。
+// v0.9.42：按用户要求，基址一律通过模块名取，不写死绝对地址。
+// 先 GetModuleHandleA("gamemd.exe")；取不到才回退主模块（Syringe 注入下通常就是 exe 本身）。
+static std::uint32_t ModuleBaseByName(const char* name) {
+    HMODULE h = name ? GetModuleHandleA(name) : nullptr;
+    if (!h) h = GetModuleHandleA(nullptr);
+    return (std::uint32_t)(std::uintptr_t)h;
+}
+
+// v0.9.42：PE 头里的 ImageBase 也运行时读，不再硬编码 0x00400000。
+static std::uint32_t ReadPeImageBase(HMODULE hmod) {
+    if (!hmod) return 0;
+    __try {
+        const unsigned char* p = (const unsigned char*)hmod;
+        const std::uint32_t lfanew = *(const std::uint32_t*)(p + 0x3C);
+        const unsigned char* nt = p + lfanew;
+        return *(const std::uint32_t*)(nt + 24 + 28);   // OptionalHeader.ImageBase
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 static void LogMainModuleBase() {
     __try {
-        const std::uintptr_t base = (std::uintptr_t)GetModuleHandleA(nullptr);
+        // v0.9.42：基址按模块名取；ImageBase 从 PE 头读，两者都不写死。
+        const HMODULE hByName = GetModuleHandleA("gamemd.exe");
+        const HMODULE hMain = GetModuleHandleA(nullptr);
+        const std::uintptr_t base = (std::uintptr_t)(hByName ? hByName : hMain);
         const std::uintptr_t kVa = 0x004D9427;          // .inj 里写的地址
-        const std::uintptr_t kImageBase = 0x00400000;   // exe 头里的 ImageBase
+        const std::uint32_t peIb = ReadPeImageBase(hMain);
+        const std::uintptr_t kImageBase = peIb ? (std::uintptr_t)peIb : 0x00400000u;
         const std::uintptr_t rva = kVa - kImageBase;    // 0x000D9427
         const std::uintptr_t realVa = base + rva;
 
@@ -369,8 +398,10 @@ static void LogMainModuleBase() {
 
         char buf[320];
         std::snprintf(buf, sizeof(buf),
-                      "mainmod: base=0x%08X（exe 头 ImageBase=0x00400000，%s）",
-                      (unsigned)base, base == kImageBase ? "一致" : "不一致 → 已被重定位");
+                      "mainmod: base=0x%08X（byName(\"gamemd.exe\")=0x%08X 主模块=0x%08X PE头ImageBase=0x%08X %s）",
+                      (unsigned)base, (unsigned)(std::uintptr_t)hByName,
+                      (unsigned)(std::uintptr_t)hMain, (unsigned)kImageBase,
+                      base == kImageBase ? "一致" : "不一致 → 已被重定位");
         RawLog(buf);
 
         std::uint32_t w1 = 0, w2 = 0;
@@ -531,6 +562,9 @@ struct Cfg {
     int findTable = 1;
     // v0.9.36：反查改成轮次制 —— 每 20 秒扫一轮并试读，直到采纳成功或超时。
     int findWaitSec = 600;
+    // v0.9.43：是否已进入对局。0=auto（坦克位置/hook 回调）1=hotkey（手动标记）2=always
+    int ingameMode = 0;
+    std::uint32_t ingameHotkey = 0x78;   // F9
     int calibMode = 0;                 // 0=auto（等跃迁，每局一次）1=force（旧行为：按扫描拍标定）2=off
     int calibDelayMs = 1500;           // 跃迁后再等多久才读（给箱子生成留时间）
     int calibWaitSec = 900;            // 等跃迁的上限秒数，超时只提示、不自动标定
@@ -689,6 +723,11 @@ static bool LoadCfg(Cfg& c) {
     c.tableLayout = (IniStr("map", "table_layout", "script") == "legacy") ? 1 : 0;
     c.findTable = IniFlag("map", "find_table", c.findTable != 0) ? 1 : 0;
     c.findWaitSec = (int)IniNum("map", "find_wait_sec", c.findWaitSec);
+    {
+        const std::string im = IniStr("ingame", "mode", "auto");
+        c.ingameMode = (im == "always") ? 2 : ((im == "hotkey") ? 1 : 0);
+    }
+    c.ingameHotkey = (std::uint32_t)IniNum("ingame", "hotkey", (long)c.ingameHotkey);
     c.calibMode = (int)IniNum("map", "calibrate_mode", c.calibMode);
     c.calibDelayMs = (int)IniNum("map", "calibrate_delay_ms", c.calibDelayMs);
     c.calibWaitSec = (int)IniNum("map", "calibrate_wait_sec", c.calibWaitSec);
@@ -1246,8 +1285,28 @@ static void ScanCrateCodePatterns() {
 // 也就是「模块基址 + 0x47F940」，不是绝对地址 0x0087F940。
 // 加壳/重定位后两者会不同，写死绝对地址正是之前一直读不到的根源之一。
 static std::uint32_t CrateTableScriptBase() {
-    const std::uint32_t b = (std::uint32_t)(std::uintptr_t)GetModuleHandleA(nullptr);
-    return b ? (b + 0x47F940u) : 0u;
+    static std::uint32_t s_base = 0;
+    static bool s_logged = false;
+    if (!s_base) {
+        const HMODULE byName = GetModuleHandleA("gamemd.exe");   // v0.9.42：按名字取
+        const HMODULE byMain = GetModuleHandleA(nullptr);
+        const std::uint32_t mod = byName ? (std::uint32_t)(std::uintptr_t)byName
+                                         : (std::uint32_t)(std::uintptr_t)byMain;
+        s_base = mod ? (mod + 0x47F940u) : 0u;
+        if (!s_logged) {
+            s_logged = true;
+            char lb[340];
+            std::snprintf(lb, sizeof(lb),
+                          "base: GetModuleHandleA(\"gamemd.exe\")=0x%08X%s | 主模块=0x%08X | 箱表基址=%s0x%08X（RVA 0x47F940）",
+                          (unsigned)(std::uintptr_t)byName,
+                          byName ? "" : "（取不到→回退主模块）",
+                          (unsigned)(std::uintptr_t)byMain,
+                          s_base ? "" : "读不到，",
+                          (unsigned)s_base);
+            RawLog(lb);
+        }
+    }
+    return s_base;
 }
 
 // v0.9.31/32：探针、标定、读箱子统一用这个基址。ini calibrate_base 非 0 时以它为准。
@@ -1385,9 +1444,14 @@ static void ScanImageCandidates(const char* when) {
 // 注意：「9」不是最多 9 个箱子，那只是这次测试放的数量；
 //     长度完全由结尾的 FFFFFFFF 决定，所以这里逐组扫到终止标记为止。
 // ============================================================
-static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reason) {
+static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reason,
+                                     std::uint32_t baseOverride = 0) {
     out.clear();
-    const std::uint32_t base = CrateTableBase();
+    const std::uint32_t base = baseOverride ? baseOverride : CrateTableBase();
+    // v0.9.41：dump 一律打在默认基址（模块基址 + 0x47F940），不跟着候选走 ——
+    // v0.9.40 的 tbl-dump 打的是候选 0x0040B758，用户关心的 0x0087F940 反而没落下来。
+    const std::uint32_t scriptBase = CrateTableScriptBase();
+    const std::uint32_t dumpBase = scriptBase ? scriptBase : base;
     if (!base) { reason = "基址为 0（getAddress(gamemd.exe) 取不到）"; return false; }
 
     const std::uint32_t kStride = 0x10u;
@@ -1436,7 +1500,20 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
                           (int)(w3 & 0xFFu), (int)((w3 >> 16) & 0xFFu));
             RawLog(gb);
         }
-        DumpHex("tbl-dump", base, 256);
+        DumpHex("tbl-dump", dumpBase, 256);
+        return false;
+    }
+    // v0.9.44：组数超过槽位上限（默认 256）就说明这不是箱表 —— 实测 0x0087F940 是线程栈，
+    // 能一路读到 4096 组「合法坐标」。每拍构造这么大的 vector 会把进程堆搅得很碎，
+    // 而 MCV 展开成基地需要一次分配大量对象，正好在这种碎片堆上崩。
+    const int slotLimit = (g_cfg.crateSlots > 0) ? g_cfg.crateSlots : 256;
+    if ((int)out.size() > slotLimit) {
+        const int n = (int)out.size();
+        out.clear();
+        char b2[300];
+        std::snprintf(b2, sizeof(b2), "读到 %d 组 > 槽位上限 %d —— 不是箱表（基址 0x%08X）",
+                      n, slotLimit, (unsigned)base);
+        reason = b2;
         return false;
     }
     char b[460];    // v0.9.40：v0.9.37 把这个声明挪进了 if 块并改名 b2，成功分支只剩使用、
@@ -1469,7 +1546,14 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
     }
     // v0.9.39：不管坐标合不合法，基址起 256 字节（16 组）原样落地。
     // slot 行是按 out 打的、会被坐标过滤漏掉几组，这一份不会。
-    DumpHex("tbl-dump", base, 256);
+    // v0.9.44：节流到每 10 次打一次 —— 每拍都打 16 行，日志和 IO 都吃不消。
+    {
+        static int s_dumpTick = 0;
+        if (++s_dumpTick >= 10 || s_dumpTick == 1) {
+            if (s_dumpTick >= 10) s_dumpTick = 0;
+            DumpHex("tbl-dump", dumpBase, 256);
+        }
+    }
     return true;
 }
 
@@ -1481,6 +1565,10 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
 // 这条路径不依赖任何模块基址 —— 壳把数据解密到匿名内存也能找到。
 // ============================================================
 static int g_findTableStage = 0;   // 0=没跑过 1=已跑过（FindCrateTableByTerminator 内部用）
+// v0.9.41：反查出的最优候选先放这里，不再直接写 g_cfg.calibrateBase。
+// v0.9.40 的日志证明「先写全局、再试读」会把 tbl-dump 打到候选地址上，
+// 而且 beat 读箱表也会瞬间切到候选，噪声很大。
+static std::uint32_t g_findBest = 0;
 // v0.9.36：反查轮次制。每 20 秒一轮、每轮扫完都要试读；读不通就还原基址等下一轮。
 static int g_findRound = 0;        // 已跑过的轮数
 static bool g_findAdopted = false; // 是否已有一轮试读通过（通过后不再扫）
@@ -1584,10 +1672,10 @@ static void FindCrateTableByTerminator(int autoAdopt) {
         int best = 0;
         for (int i = 1; i < candCnt; ++i)
             if (candRun[i] > candRun[best]) best = i;
-        g_cfg.calibrateBase = cand[best];
+        g_findBest = cand[best];
         std::snprintf(b, sizeof(b),
-                      "find: 暂定最优候选 0x%08X（连续 %d 组、共 %d 个候选）—— 还要过试读，读不通会立刻丢掉",
-                      (unsigned)g_cfg.calibrateBase, candRun[best], candCnt);
+                      "find: 暂定最优候选 0x%08X（连续 %d 组、共 %d 个候选）—— 存到 g_findBest，试读通过才采纳",
+                      (unsigned)g_findBest, candRun[best], candCnt);
         RawLog(b);
     }
 }
@@ -1599,25 +1687,25 @@ static void FindCrateTableByTerminator(int autoAdopt) {
 // ③ 与 [map] crate_count 一致（用户知道地图上放了几个）。任一不符就还原基址、等下一轮。
 static bool TryAdoptTableByFind(int round) {
     g_findTableStage = 0;                 // 允许这一轮重扫
-    FindCrateTableByTerminator(1);        // 1 = 找到就暂定写回 g_cfg.calibrateBase
+    FindCrateTableByTerminator(1);        // 1 = 找到就存到 g_findBest（不碰 g_cfg.calibrateBase）
     char b[760];
-    if (!g_cfg.calibrateBase) {
+    if (!g_findBest) {
         std::snprintf(b, sizeof(b), "find: 第 %d 轮没有候选（箱表多半还没生成）→ 20 秒后再试", round);
         RawLog(b);
         return false;
     }
 
-    const std::uint32_t cand = g_cfg.calibrateBase;
+    const std::uint32_t cand = g_findBest;
     std::vector<Crate> t;
     std::string rs;
-    bool ok = ReadCratesByScriptLayout(t, rs);
+    bool ok = ReadCratesByScriptLayout(t, rs, cand);   // 用候选地址试读，不动全局
 
     if (ok && (t.empty() || (int)t.size() > 64)) {
         std::snprintf(b, sizeof(b),
                       "find: 第 %d 轮候选 0x%08X 读到 %d 组（不在 1~64 的合理范围）→ 丢弃",
                       round, (unsigned)cand, (int)t.size());
         RawLog(b);
-        g_cfg.calibrateBase = 0;
+        g_findBest = 0;
         return false;
     }
     if (ok && g_cfg.crateCount > 0 && (int)t.size() != g_cfg.crateCount) {
@@ -1626,7 +1714,7 @@ static bool TryAdoptTableByFind(int round) {
                       "（地图上实际几个箱子，就把 ini 的 crate_count 改成几）",
                       round, (unsigned)cand, (int)t.size(), g_cfg.crateCount);
         RawLog(b);
-        g_cfg.calibrateBase = 0;
+        g_findBest = 0;
         return false;
     }
     if (ok) {
@@ -1634,6 +1722,7 @@ static bool TryAdoptTableByFind(int round) {
                       "find: 第 %d 轮采纳 0x%08X 试读通过（%d 组）→ 就用它继续（只对本次运行生效，不改 ini）",
                       round, (unsigned)cand, (int)t.size());
         RawLog(b);
+        g_cfg.calibrateBase = cand;   // 试读通过才真正采纳
         g_findAdopted = true;
         return true;
     }
@@ -1656,7 +1745,7 @@ static bool TryAdoptTableByFind(int round) {
         std::snprintf(nb, sizeof(nb), "find:   候选共读到 %d 组（超过 32 组只打前 32 组）", (int)t.size());
         RawLog(nb);
     }
-    g_cfg.calibrateBase = 0;               // 还原：不能留一个读不通的基址
+    g_findBest = 0;                       // 丢弃候选；全局基址本来就没被动过
     return false;
 }
 
@@ -2462,6 +2551,46 @@ static bool ReadTankPos(Pos& out) {
     return true;
 }
 
+// v0.9.43：只「读」按键状态，不模拟任何输入（红线：不得模拟鼠标/键盘）。
+static void PollIngameHotkey() {
+    static bool s_prevDown = false;
+    if (!g_cfg.ingameHotkey) return;
+    const bool down = (GetAsyncKeyState((int)g_cfg.ingameHotkey) & 0x8000) != 0;
+    if (down && !s_prevDown) {
+        const bool nowOn = (InterlockedCompareExchange(&g_ingameManual, 0, 0) == 0);
+        InterlockedExchange(&g_ingameManual, nowOn ? 1 : 0);
+        Log("ingame: 热键 0x%X → 手动标记为%s", (unsigned)g_cfg.ingameHotkey,
+            nowOn ? "已在对局中（不再自动判断）" : "未进对局（恢复自动判断）");
+    }
+    s_prevDown = down;
+}
+
+// v0.9.43：判断现在是不是在游戏画面里（而不是主菜单/选图/加载中）。
+// 依据按可靠性排序：always 模式 > 热键手动标记 > 坦克位置可读 > hook 回过单位。
+// 前两条不受加壳影响；后两条是间接信号（坦克地址未标定时只能靠 hook）。
+static bool IsInGameNow(char* why, std::size_t whyLen) {
+    if (g_cfg.ingameMode == 2) {
+        std::snprintf(why, whyLen, "mode=always，不判断");
+        return true;
+    }
+    if (InterlockedCompareExchange(&g_ingameManual, 0, 0) != 0) {
+        std::snprintf(why, whyLen, "热键手动标记");
+        return true;
+    }
+    Pos p{0, 0};
+    if (ReadTankPos(p)) {
+        std::snprintf(why, whyLen, "坦克位置可读 (%d,%d)", p.first, p.second);
+        return true;
+    }
+    const LONG seen = InterlockedCompareExchange(&g_hookSeen, 0, 0);
+    if (seen > 0) {
+        std::snprintf(why, whyLen, "hook 回调见过单位 %ld 次", (long)seen);
+        return true;
+    }
+    std::snprintf(why, whyLen, "坦克位置读不到（tank.addr=0）、hook 未见单位、无热键标记");
+    return false;
+}
+
 static void Tick() {
     // v0.5.0：只有检测到「警戒」才干活。没警戒就什么都不做 —— 这是用户要求的核心顺序。
     // v0.7.0：require_guard=0 时跳过这个门槛（无 hook 环境下验证巡逻/捡箱用）。
@@ -2478,6 +2607,17 @@ static void Tick() {
     std::string reason;
     if (!ReadCrates(crates, reason))
         BeatOnce(&g_kick, "箱表读取失败：%s（基址 0x%08X）", reason.c_str(), (unsigned)CrateTableBase());
+
+    // v0.9.44：箱数必须与 crate_count 对上，否则本拍完全不动作。
+    // 实测 0x0087F940 是线程栈，能「读出」61 组垃圾坐标；不拦住的话每拍都会
+    // 把它们当目标、往 blacklist 里塞，同时反复构造/销毁 4096 元素的 vector ——
+    // 堆被搅碎，而 MCV 展开成基地恰好要一次分配大量对象，于是在那一步崩掉。
+    if (g_cfg.crateCount > 0 && (int)crates.size() != g_cfg.crateCount) {
+        static volatile LONG s_cntKick = 0;
+        BeatOnce(&s_cntKick, "箱表不可信：读到 %d 组 ≠ crate_count=%d（基址 0x%08X）→ 本拍不动作",
+                 (int)crates.size(), g_cfg.crateCount, (unsigned)CrateTableBase());
+        return;
+    }
 
     // 1) 已有目标：等它消失 / 超时拉黑 / 定期重发
     if (st.target.active) {
@@ -2496,7 +2636,10 @@ static void Tick() {
             return;
         }
         if ((now - st.target.started) > (DWORD)(g_cfg.timeoutSec * 1000)) {
-            st.blacklist[st.target.addr] = now + (DWORD)(g_cfg.blackTtlSec * 1000);
+            if (st.blacklist.size() < 2048)   // v0.9.44：上限，避免垃圾箱表把 map 撑爆
+                st.blacklist[st.target.addr] = now + (DWORD)(g_cfg.blackTtlSec * 1000);
+            else
+                st.blacklist.clear();
             ++st.timeouts;
             st.target.active = false;
             Log("超时：0x%08X 拉黑 %.0f 秒", st.target.addr, g_cfg.blackTtlSec);
@@ -2779,6 +2922,7 @@ static bool HotkeyEdge(int vk, bool& prev) {
 }
 
 static void StepIfDue() {
+    static int s_prevInGameLog = -1;   // v0.9.43：-1 = 还没打过 ingame: 行
     // v0.7.0：配置加载挪到这里，不能只挂在 hook 回调里 ——
     // 实机日志证实 .inj 未生效时 hook 从不被调用，EnsureInit 于是不执行，
     // ini 里的 tank.addr / radius / crate_offs 全部等于没写（跑的是代码默认值）。
@@ -2891,7 +3035,16 @@ static void StepIfDue() {
         // v0.9.36：改成轮次制。v0.9.33/35 是第 1 拍（启动 3 秒、还在主菜单）扫一次就锁死，
         // 扫出来的 12 个候选全在 0x000100EC 这类低地址垃圾区，而且之后再也不扫。
         // 现在每 20 秒扫一轮、每轮都试读，直到采纳成功或 find_wait_sec 超时。
-        if (g_cfg.findTable && !g_findAdopted) {
+        // v0.9.43：先判断是否已进入对局。菜单/选图/加载阶段做反查只会扫出一堆垃圾候选，
+        // 而且这个判断也决定日志里 ingame: 那行 —— 之后排查「为什么箱表读不到」先看它。
+        char iwhy[200];
+        PollIngameHotkey();
+        const bool inGame = IsInGameNow(iwhy, sizeof(iwhy));
+        if ((int)inGame != s_prevInGameLog) {
+            s_prevInGameLog = (int)inGame;
+            Log("ingame: %s（依据：%s）", inGame ? "已进入对局" : "不在对局（菜单/加载中）", iwhy);
+        }
+        if (inGame && g_cfg.findTable && !g_findAdopted) {
             const DWORD nowf = GetTickCount();
             if (!s_findDeadline) {
                 const int ws = g_cfg.findWaitSec > 0 ? g_cfg.findWaitSec : 600;
@@ -3547,7 +3700,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.40 已进入 gamemd.exe 进程（读通后无条件 tbl-dump 256 字节；修 C2065）");
+    RawLog("load: AutoCrateHook v0.9.44 已进入 gamemd.exe 进程（箱表不可信就不动作，防 MCV 展开时崩）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
