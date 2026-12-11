@@ -1,31 +1,34 @@
-// AutoCrateHook.cpp  v0.9.36  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.39  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.36（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.36” 开头，
-//     且日志会出现「find: 第 N 轮（第 M 拍，约 T 秒）开始反查」这种轮次制反查行。
+//  ★ 版本标记：v0.9.39（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.39” 开头，
+//     且日志读通箱表后一定会有「tbl-dump: 0x0087F940 | …」24 行 256 字节原始字节。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //
-//  v0.9.36 反查改轮次制 + 试读门槛（实机日志证明 v0.9.35 的自动反查没生效）
-//     实测 v0.9.35：find: 是在第 1 拍（启动 3 秒、还在主菜单）扫的一次性普查，
-//     12 个候选全落在 0x000100EC 这类低地址垃圾区；整局没有一行 calib: ——
-//     因为 AutoCalibrateCrateTable 只在「箱表清零→重新有值」跃迁时被调用，
-//     而这台机器上 0x0087F940 一直是 RESERVE/FREE，等不到跃迁，于是永不标定。
-//     现在：心跳每 20 秒扫一轮（直到成功或 find_wait_sec 超时），每轮候选都要先
-//     试读，读通（结构对 + 1~64 组 + 与 crate_count 一致）才留下，否则立刻还原。
+//  v0.9.39 读通时无条件 hex dump 256 字节（v0.9.38 的 slot 行不够用）
+//     v0.9.38 的 slot 行是「按 out 里的组打」，而 out 只收 +0x0C 坐标合法的槽 ——
+//     若 0x0087F940 / 0x0087F950 / 0x0087F960 的 +0x0C 是 0 或 0xFFFF 就会被跳过，
+//     正好漏掉最需要看清的几组（diag-slot 已显示 0x0087F940 首个 DWORD = 0）。
+//     现在：读通后直接 DumpHex("tbl-dump", base, 256)，0x0087F940~0x0087F98F
+//     共 16 组、每组 16 字节全部落地，不受任何坐标过滤影响。
 //
-//  v0.9.35 标定自动化：默认基址读不到就自己反查并重试
-//     AutoCalibrateCrateTable 现在先按脚本布局读一遍；失败且 find_table=1 时，
-//     自动调 FindCrateTableByTerminator(1) 全内存反查，把「连续合法组数最多」的
-//     候选写回 g_cfg.calibrateBase（只改内存、不改 ini），然后立刻重试读取。
-//     尊重手工值：calibrate_base 非 0 时一律不自动覆盖。
-//     注意：原先按 cand[candCnt-1] 取候选是错的 —— 那是最后一个，不等于最优。
+//  v0.9.38 读通也要全组 dump（实测 0x0087F940 已能读通：61 组、终止于 0x0087FD10）
+//     21:01:47 日志：beat 显示「有效 61 组 | 终止于第 61 组(0x0087FD10 FFFFFFFF)」，
+//     61*0x10 = 0x3D0，0x0087F940+0x3D0 = 0x0087FD10 —— 基址、stride、终止符全对，
+//     说明箱表本来就找对了；问题是 61 组里只有 3 个是真箱子（用户已确认地图 3 个），
+//     其余是坐标恰好落在 0..511 的哨兵/空槽，只按「坐标合法」过滤筛不掉。
+//     现在：读通时把每组的 4 个 DWORD 全打出来（上限 96 组），用真实字节找出
+//     区分「真箱 / 空槽」的字段（多半是 +0x00 的对象指针或类型值）。
 //
-//  v0.9.34 清掉链表时代残留（用户按 4 条错误逐项核对后指出）
-//     读取逻辑本身 v0.9.32 起已是连续数组（stride 0x10 / X@+0x0C / Y@+0x0E / FFFFFFFF 结尾），
-//     但 struct Cfg 与 ini [game] 段里仍躺着「箱子链指针槽」那套死字段与死配置，
-//     最容易把人带偏：base=0x0087F940（写成指针槽）、next_off、cell_off=0x10、
-//     node_size=0x100、max_nodes、cell_mode —— 已全部删除（含 enum CellMode）。
-//     唯一还在用 g_cfg.base 的是「箱子链读取失败」那条日志文案，一并改成箱表/基址。
+//  v0.9.37 布局取证 + 修「箱子 4096 个」的误导
+//     实测 v0.9.36 日志：0x0087F940 这次是「有值（非零 514）」，但按 stride 0x10
+//     读满 4096 组都没遇到 FFFFFFFF —— 说明「stride 0x10 + FFFFFFFF 结尾」这套 CE
+//     脚本布局在这台 Ares 3.0 上不成立；而读失败时已 push 进去的 4096 组仍被当成
+//     箱子显示出去（beat 行「箱子 4096 个」）。现在：① 读失败一律清空 out；
+//     ② 失败时把基址处前 8 组的 4 个 DWORD 逐行打印 + 256 字节 hex dump，
+//     用来反推真实 stride 与 X/Y 偏移；③ 候选试读失败时打印它读到的坐标（最多 32 组），
+//     可与地图上箱子的实际位置逐一对照，判断这个候选是真的还是垃圾。
+//
 //
 // ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
@@ -1413,18 +1416,59 @@ static bool ReadCratesByScriptLayout(std::vector<Crate>& out, std::string& reaso
         out.push_back(c);
     }
 
-    char b[460];
     if (termIdx < 0) {
-        std::snprintf(b, sizeof(b),
-                      "未遇终止标记 FFFFFFFF（读了 %d 组，上限 %d）—— 基址 0x%08X 可能不对",
+        // v0.9.37：读失败时已 push 的 4096 组不能被当成箱子（否则 beat 行显示「箱子 4096 个」）。
+        out.clear();
+        char b2[460];
+        std::snprintf(b2, sizeof(b2),
+                      "未遇终止标记 FFFFFFFF（读了 %d 组，上限 %d）—— 基址 0x%08X 的布局不是 stride 0x10 + FFFFFFFF 结尾",
                       nRead, kMaxSlots, (unsigned)base);
-        reason = b;
+        reason = b2;
+        // v0.9.37：把基址处前 8 组的 4 个 DWORD 打出来，用真实内存反推 stride 与 X/Y 偏移。
+        for (int g = 0; g < 8; ++g) {
+            const std::uint32_t pg = base + (std::uint32_t)g * kStride;
+            std::uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            if (!SafeRead32(pg, &w0) || !SafeRead32(pg + 4u, &w1) ||
+                !SafeRead32(pg + 8u, &w2) || !SafeRead32(pg + 0x0Cu, &w3)) break;
+            char gb[300];
+            std::snprintf(gb, sizeof(gb),
+                          "slot %d: 0x%08X = %08X %08X %08X %08X | 若按 +0x0C 解读 = (%d,%d)",
+                          g, (unsigned)pg, (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
+                          (int)(w3 & 0xFFu), (int)((w3 >> 16) & 0xFFu));
+            RawLog(gb);
+        }
+        DumpHex("tbl-dump", base, 256);
         return false;
     }
     std::snprintf(b, sizeof(b),
                   "脚本布局 stride=0x10 X@+0x0C Y@+0x0E | 基址 0x%08X | 有效 %d 组 | 终止于第 %d 组(0x%08X FFFFFFFF)",
                   (unsigned)base, (int)out.size(), termIdx, (unsigned)termAddr);
     reason = b;
+    // v0.9.38：读通了也要打全组原始字节。实测 61 组里只有 3 个是真箱子，
+    // 其余是坐标恰好合法的空槽 —— 只看解析后的坐标分不出来，必须看 +0x00/+0x04/+0x08。
+    {
+        const int gShow = (int)out.size() > 96 ? 96 : (int)out.size();
+        for (int i = 0; i < gShow; ++i) {
+            const std::uint32_t p = out[i].addr;
+            std::uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            if (!SafeRead32(p, &w0) || !SafeRead32(p + 4u, &w1) ||
+                !SafeRead32(p + 8u, &w2) || !SafeRead32(p + 0x0Cu, &w3)) break;
+            char gb[300];
+            std::snprintf(gb, sizeof(gb),
+                          "slot %d: 0x%08X = %08X %08X %08X %08X | (%d,%d)",
+                          i, (unsigned)p, (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
+                          (int)(w3 & 0xFFu), (int)((w3 >> 16) & 0xFFu));
+            RawLog(gb);
+        }
+        if ((int)out.size() > gShow) {
+            char rb[200];
+            std::snprintf(rb, sizeof(rb), "slot: 共 %d 组，只打前 %d 组", (int)out.size(), gShow);
+            RawLog(rb);
+        }
+    }
+    // v0.9.39：不管坐标合不合法，基址起 256 字节（16 组）原样落地。
+    // slot 行是按 out 打的、会被坐标过滤漏掉几组，这一份不会。
+    DumpHex("tbl-dump", base, 256);
     return true;
 }
 
@@ -1597,6 +1641,20 @@ static bool TryAdoptTableByFind(int round) {
                   "find: 第 %d 轮候选 0x%08X 试读不通（%s）→ 丢弃，20 秒后再试",
                   round, (unsigned)cand, rs.c_str());
     RawLog(b);
+    // v0.9.37：把它读到的坐标打出来 —— 与地图上箱子的实际位置一对照，就知道这候选是真是假。
+    const int nShow = (int)t.size() > 32 ? 32 : (int)t.size();
+    for (int i = 0; i < nShow; ++i) {
+        const Pos q = CellXy(t[i].cell);
+        char cb[220];
+        std::snprintf(cb, sizeof(cb), "find:   组 %d: 0x%08X cell=%d → (%d,%d)",
+                      i, (unsigned)t[i].addr, t[i].cell, q.first, q.second);
+        RawLog(cb);
+    }
+    if (!t.empty()) {
+        char nb[220];
+        std::snprintf(nb, sizeof(nb), "find:   候选共读到 %d 组（超过 32 组只打前 32 组）", (int)t.size());
+        RawLog(nb);
+    }
     g_cfg.calibrateBase = 0;               // 还原：不能留一个读不通的基址
     return false;
 }
@@ -3488,7 +3546,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.36 已进入 gamemd.exe 进程（反查改轮次制：每 20 秒一轮，候选先试读再采纳）");
+    RawLog("load: AutoCrateHook v0.9.39 已进入 gamemd.exe 进程（读通后无条件 tbl-dump 256 字节）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
