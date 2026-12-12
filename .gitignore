@@ -1,0 +1,18 @@
+# 构建产物
+build/
+out/
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.exp
+*.lib
+
+# 游戏运行产物（本插件生成的日志）
+BoxReader.log
+BoxReader_boxes.txt
+
+# 编辑器
+.vs/
+.vscode/
+CMakeUserPresets.json
