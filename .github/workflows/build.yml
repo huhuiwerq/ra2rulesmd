@@ -18,32 +18,69 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show toolchain
+      # 不再依赖 "Visual Studio 17 2022" 生成器：新版 runner 上可能只有更新版本的 VS，
+      # CMake 找不到同名生成器就会报 "could not find any instance of Visual Studio"。
+      # 这里用 vswhere 定位 VS，再靠 vcvarsall 注入 x86 环境变量，用 Ninja 生成。
+      - name: Configure & Build (x86, MSVC + Ninja)
         shell: pwsh
         run: |
-          cmake --version
-          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationVersion
+          $ErrorActionPreference = 'Stop'
 
-      - name: Configure (Win32)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "找不到 vswhere: $vswhere" }
 
-      - name: Build (Release)
-        run: cmake --build build --config Release --parallel
+          $vs = & $vswhere -latest -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -property installationPath
+          if (-not $vs) { throw "没有任何 Visual Studio 安装了 C++ x86 工具链" }
+          Write-Host "Visual Studio: $vs"
+
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path $vcvars)) { throw "找不到 vcvarsall.bat: $vcvars" }
+
+          # 把 vcvarsall x86 设置的环境变量搬进当前 PowerShell 会话
+          cmd /c "call `"$vcvars`" x86 >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+          }
+
+          Write-Host "---- toolchain ----"
+          cmake --version | Select-Object -First 1
+          (cl 2>&1 | Select-String 'Version').Line
+          Write-Host "---- configure ----"
+
+          $generator = if (Get-Command ninja -ErrorAction SilentlyContinue) { 'Ninja' } else { 'NMake Makefiles' }
+          Write-Host "generator: $generator"
+
+          cmake -S . -B build -G "$generator" -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败" }
+
+          Write-Host "---- build ----"
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 
       - name: Collect artifacts
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item build/Release/BoxReader.dll out/BoxReader.dll
-          Copy-Item BoxReader.dll.inj       out/BoxReader.dll.inj
-          Copy-Item README.md               out/README.md
-          Get-ChildItem out | Format-Table Name, Length
+
+          $dll = Get-ChildItem -Path build -Recurse -Filter BoxReader.dll |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $dll) { throw "构建目录里没找到 BoxReader.dll" }
+          Write-Host "found: $($dll.FullName)"
+
+          Copy-Item $dll.FullName out/BoxReader.dll
+          Copy-Item BoxReader.dll.inj out/BoxReader.dll.inj
+          Copy-Item README.md         out/README.md
+
           # 校验：必须是 32 位 PE（machine = 0x014C = I386）
-          $bytes = [System.IO.File]::ReadAllBytes("out/BoxReader.dll")
+          $bytes = [System.IO.File]::ReadAllBytes("$PWD/out/BoxReader.dll")
           $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
           $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
           Write-Host ("PE machine = 0x{0:X4}" -f $machine)
-          if ($machine -ne 0x014C) { throw "不是 32 位 DLL，machine=$machine" }
+          if ($machine -ne 0x014C) { throw "不是 32 位 DLL，machine=0x$($machine.ToString('X4'))" }
+
+          Get-ChildItem out | Format-Table Name, Length
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
