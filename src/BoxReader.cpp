@@ -1,6 +1,6 @@
 // ============================================================================
 //  BoxReader.cpp  —— 红警2 尤里的复仇 1.001 箱子坐标读取插件（Syringe 注入）
-//  Version : 1.0.5
+//  Version : 1.0.6
 //  产物     : BoxReader.dll  +  BoxReader.dll.inj（文件名不带版本号；
 //             版本号只写在注释与压缩包名里）
 //
@@ -15,15 +15,12 @@
 //  本 DLL 只做只读轮询，不改游戏内存、不挂钩子。
 //
 //  变更：
-//    v1.0.5  【修正 v1.0.4 的倒退】
-//            - worker 的所有退出路径（目标不符 / 熔断 / 正常退出）一律只 return，
-//              不再调用 Log()/LogClose()，彻底消除"detach 后 CRT 已卸载仍 fclose"崩溃；
-//            - WriteTextSnapshot 恢复加锁（v1.0.3 做法）。DumpSnapshot 中 Log() 与
-//              WriteTextSnapshot() 各自独立加锁、不嵌套，本就不存在递归锁；
-//            - detach 只 SetEvent + 关句柄，不等待、不调 CRT；
-//            - g_attached 用 InterlockedCompareExchange 读，语义与说明一致；
-//            - 移除 InterlockedExchangePointer 的过度设计（CreateThread 后直接赋值，
-//              detach 不依赖 g_worker 做同步，仅用于关闭句柄）。
+//    v1.0.6  【修正编译错误】DelayedWorkerStart 签名从 VOID CALLBACK(PVOID)
+//            改为 DWORD WINAPI(PVOID)，与 QueueUserWorkItem 要求的
+//            LPTHREAD_START_ROUTINE（DWORD (WINAPI *)(LPVOID)）完全一致。
+//            v1.0.5 的 VOID 返回无法转换为 DWORD 返回，MSVC C2664。
+//    v1.0.5  worker 所有退出路径只 return 不调 CRT；WriteTextSnapshot 恢复加锁；
+//            detach 只 SetEvent + 关句柄不等待；g_attached 用 InterlockedCompareExchange 读。
 //    v1.0.4  【已撤销】错误地恢复 worker 退出路径 LogClose、去掉快照写锁。
 //    v1.0.3  worker 退出不调 CRT；WriteTextSnapshot 纳入锁；detach 不等待；
 //            导出函数加进程/初始化检查；删除 pragma 统一 .def。
@@ -43,7 +40,7 @@
 #include <cwchar>
 
 #ifndef BOXREADER_VERSION_STR
-#define BOXREADER_VERSION_STR "1.0.5"
+#define BOXREADER_VERSION_STR "1.0.6"
 #endif
 
 // 结构化异常保护：仅 MSVC 提供 __try/__except；MinGW 下退化为普通执行
@@ -327,10 +324,16 @@ DWORD WINAPI Worker(LPVOID) {
 // ---------------------------------------------------------------- 延迟启动 --
 // 用 QueueUserWorkItem 在 loader 锁释放后起真正的 worker 线程，
 // 避免 DllMain 内直接 CreateThread 导致 loader 锁死锁。
-VOID CALLBACK DelayedWorkerStart(PVOID) {
+//
+// 签名必须与 LPTHREAD_START_ROUTINE 完全一致：
+//     typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(LPVOID lpThreadParameter);
+// 即：返回 DWORD、调用约定 WINAPI(__stdcall)、参数 LPVOID。
+// v1.0.5 及更早版本误写为 VOID CALLBACK(PVOID)，返回类型不匹配导致 C2664。
+DWORD WINAPI DelayedWorkerStart(PVOID) {
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     // CreateThread 失败时兜底置事件，避免 detach 端无谓等待
     if (!g_worker && g_workerReady) SetEvent(g_workerReady);
+    return 0;
 }
 
 }  // namespace
