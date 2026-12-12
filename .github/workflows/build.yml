@@ -1,10 +1,11 @@
 # ============================================================================
-#  build.yml  ——  BoxReader v1.0.0 GitHub Actions 工作流
-#  Version : 1.0.0
+#  build.yml  ——  BoxReader GitHub Actions 工作流
+#  Version : 1.0.2
 #
-#  产物：只出一个压缩包 BoxReader_v1.0.0.zip
-#        内含 BoxReader_v1.0.0.dll + BoxReader_v1.0.0.dll.inj（+ README.md，若仓库有）
-#  artifact：BoxReader_v1.0.0（内容就是那个 zip，解压即用）
+#  产物：只出一个压缩包  BoxReader-v<版本>.zip（压缩包名带版本号）
+#        包内文件名不带版本号：BoxReader.dll / BoxReader.dll.inj /
+#                              BoxReaderProbe.exe / README.md
+#  artifact：BoxReader_<版本>（内容就是那个 zip，解压即用）
 #
 #  不依赖 "Visual Studio 17 2022" 生成器：新版 runner 上可能只有更新版本的 VS，
 #  CMake 找不到同名生成器就会报 "could not find any instance of Visual Studio"。
@@ -23,7 +24,7 @@ permissions:
 
 jobs:
   build-win32:
-    name: Build BoxReader.dll (x86)
+    name: Build BoxReader (x86)
     runs-on: windows-latest
 
     steps:
@@ -47,12 +48,11 @@ jobs:
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
           if (-not (Test-Path $vcvars)) { throw "找不到 vcvarsall.bat: $vcvars" }
 
-          # 把 vcvarsall x86 设置的环境变量搬进当前 PowerShell 会话
           cmd /c "call `"$vcvars`" x86 >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
           }
 
-          # 版本号从 CMakeLists.txt 的 set(BOXREADER_VERSION "x.y.z") 读取，避免两处手改
+          # 版本号从 CMakeLists.txt 的 set(BOXREADER_VERSION "x.y.z") 读取
           $verLine = (Select-String -Path CMakeLists.txt -Pattern 'BOXREADER_VERSION\s+"([0-9.]+)"').Matches[0]
           if (-not $verLine) { throw "CMakeLists.txt 里没找到 BOXREADER_VERSION" }
           $ver = $verLine.Groups[1].Value
@@ -81,46 +81,51 @@ jobs:
           $ver = $env:BOXREADER_VERSION
           New-Item -ItemType Directory -Force stage | Out-Null
 
-          # 兼容产物名：新版是 BoxReader_v1.0.0.dll，旧版可能是 BoxReader.dll
-          $dll = Get-ChildItem -Path build -Recurse -Filter 'BoxReader*.dll' |
+          $dll = Get-ChildItem -Path build -Recurse -Filter 'BoxReader.dll' |
                  Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $dll) { throw "构建目录里没找到 BoxReader*.dll" }
-          Write-Host "found: $($dll.FullName)"
+          if (-not $dll) { throw "构建目录里没找到 BoxReader.dll" }
+          Write-Host "dll  : $($dll.FullName)"
 
-          $base = if ($dll.BaseName -match '_v[0-9]') { $dll.BaseName } else { "BoxReader_v$ver" }
-          $dllName = "$base.dll"
-          Copy-Item $dll.FullName (Join-Path stage $dllName) -Force
+          $probe = Get-ChildItem -Path build -Recurse -Filter 'BoxReaderProbe.exe' |
+                   Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($probe) { Write-Host "probe: $($probe.FullName)" } else { Write-Warning "没找到 BoxReaderProbe.exe" }
 
-          # 校验：必须是 32 位 PE（machine = 0x014C = I386）
-          $bytes = [System.IO.File]::ReadAllBytes((Join-Path stage $dllName))
-          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
-          Write-Host ("PE machine = 0x{0:X4}" -f $machine)
-          if ($machine -ne 0x014C) { throw "不是 32 位 DLL，machine=0x$($machine.ToString('X4'))" }
+          Copy-Item $dll.FullName (Join-Path stage 'BoxReader.dll') -Force
+          if ($probe) { Copy-Item $probe.FullName (Join-Path stage 'BoxReaderProbe.exe') -Force }
 
-          # .inj 必须与 DLL 同名配套；先找构建目录里的，再退回仓库根目录的
+          # 包内文件名固定不带版本号；.inj 必须与 DLL 同名配套
           $injSrc = Join-Path $dll.DirectoryName "$($dll.Name).inj"
           if (-not (Test-Path $injSrc)) {
-            $cand = Get-ChildItem -Path . -Filter 'BoxReader*.dll.inj' -ErrorAction SilentlyContinue |
+            $cand = Get-ChildItem -Path . -Filter 'BoxReader.dll.inj' -ErrorAction SilentlyContinue |
                     Select-Object -First 1
             if ($cand) { $injSrc = $cand.FullName }
           }
           if ($injSrc -and (Test-Path $injSrc)) {
-            Copy-Item $injSrc (Join-Path stage "$dllName.inj") -Force
+            Copy-Item $injSrc (Join-Path stage 'BoxReader.dll.inj') -Force
           } else {
             Write-Warning "未找到 .inj 清单，压缩包内将不含它（不影响注入）"
           }
 
-          # 说明文档可选：仓库里没有就跳过，不阻断构建
           if (Test-Path README.md) {
             Copy-Item README.md (Join-Path stage 'README.md') -Force
           } else {
             Write-Warning "仓库根目录无 README.md，压缩包内不含说明文档"
           }
 
+          # 校验位数：machine = 0x014C = I386
+          foreach ($bin in @('BoxReader.dll')) {
+            $p = Join-Path stage $bin
+            if (-not (Test-Path $p)) { continue }
+            $bytes = [System.IO.File]::ReadAllBytes($p)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+            Write-Host ("{0}: PE machine = 0x{1:X4}" -f $bin, $machine)
+            if ($machine -ne 0x014C) { throw "$bin 不是 32 位，machine=0x$($machine.ToString('X4'))" }
+          }
+
           Get-ChildItem stage | Format-Table Name, Length
 
-          $zip = "BoxReader_v$ver.zip"
+          $zip = "BoxReader-v$ver.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path (Join-Path stage '*') -DestinationPath $zip -CompressionLevel Optimal
           Write-Host "zip: $zip ($((Get-Item $zip).Length) bytes)"
