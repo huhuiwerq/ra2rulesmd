@@ -1,10 +1,9 @@
 # ============================================================================
 #  build.yml  ——  BoxReader GitHub Actions 工作流
-#  Version : 1.0.2
+#  Version : 1.0.1
 #
 #  产物：只出一个压缩包  BoxReader-v<版本>.zip（压缩包名带版本号）
-#        包内文件名不带版本号：BoxReader.dll / BoxReader.dll.inj /
-#                              BoxReaderProbe.exe / README.md
+#        包内文件名不带版本号：BoxReader.dll / BoxReader.dll.inj / README.md
 #  artifact：BoxReader_<版本>（内容就是那个 zip，解压即用）
 #
 #  不依赖 "Visual Studio 17 2022" 生成器：新版 runner 上可能只有更新版本的 VS，
@@ -24,7 +23,7 @@ permissions:
 
 jobs:
   build-win32:
-    name: Build BoxReader (x86)
+    name: Build BoxReader.dll (x86)
     runs-on: windows-latest
 
     steps:
@@ -84,14 +83,8 @@ jobs:
           $dll = Get-ChildItem -Path build -Recurse -Filter 'BoxReader.dll' |
                  Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $dll) { throw "构建目录里没找到 BoxReader.dll" }
-          Write-Host "dll  : $($dll.FullName)"
-
-          $probe = Get-ChildItem -Path build -Recurse -Filter 'BoxReaderProbe.exe' |
-                   Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if ($probe) { Write-Host "probe: $($probe.FullName)" } else { Write-Warning "没找到 BoxReaderProbe.exe" }
-
+          Write-Host "dll: $($dll.FullName)"
           Copy-Item $dll.FullName (Join-Path stage 'BoxReader.dll') -Force
-          if ($probe) { Copy-Item $probe.FullName (Join-Path stage 'BoxReaderProbe.exe') -Force }
 
           # 包内文件名固定不带版本号；.inj 必须与 DLL 同名配套
           $injSrc = Join-Path $dll.DirectoryName "$($dll.Name).inj"
@@ -113,15 +106,12 @@ jobs:
           }
 
           # 校验位数：machine = 0x014C = I386
-          foreach ($bin in @('BoxReader.dll')) {
-            $p = Join-Path stage $bin
-            if (-not (Test-Path $p)) { continue }
-            $bytes = [System.IO.File]::ReadAllBytes($p)
-            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-            $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
-            Write-Host ("{0}: PE machine = 0x{1:X4}" -f $bin, $machine)
-            if ($machine -ne 0x014C) { throw "$bin 不是 32 位，machine=0x$($machine.ToString('X4'))" }
-          }
+          $p = Join-Path stage 'BoxReader.dll'
+          $bytes = [System.IO.File]::ReadAllBytes($p)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          Write-Host ("BoxReader.dll: PE machine = 0x{0:X4}" -f $machine)
+          if ($machine -ne 0x014C) { throw "BoxReader.dll 不是 32 位，machine=0x$($machine.ToString('X4'))" }
 
           Get-ChildItem stage | Format-Table Name, Length
 
