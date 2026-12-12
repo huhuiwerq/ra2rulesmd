@@ -1,0 +1,18 @@
+; =====================================================================
+;  BoxReader_v1.0.0.dll.inj  —— Syringe 钩子清单（hook manifest）
+;  Version : 1.0.0
+;  配套 DLL: BoxReader_v1.0.0.dll（文件名必须与 DLL 严格一致）
+;
+;  说明（已核对 Syringe.exe 0.7.2 内部字符串与解析代码）：
+;    · Syringe 的 .inj 文件只用于“给 DLL 在 .syhks00 段里声明的钩子命名”，
+;      每行格式为：  0x00XXXXXX = 函数名 , 指令字节数
+;      （对应 Syringe 内的 sscanf 模板 "%p = %[^ ] , %x"，
+;       以及 FindDLLs 日志 "Done (%d hooks added)"）。
+;    · 本 DLL 只做只读内存轮询，不向 gamemd.exe 打任何跳转补丁，
+;      因此钩子清单为空——本文件不含任何有效条目。
+;
+;  如果 Syringe 日志出现 "ParseHooksSection: Bytes read failed"，
+;  或加载异常，直接把本文件删掉即可：.inj 不是注入的必需品，
+;  用命令行显式注入同样有效：
+;      Syringe.exe -i=BoxReader_v1.0.0.dll "gamemd.exe" -win
+; =====================================================================
