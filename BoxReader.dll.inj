@@ -1,16 +1,17 @@
 ; =====================================================================
-;  BoxReader.dll.inj  —— Syringe 钩子清单（hook manifest）
+;  BoxReader.dll.inj  —— Syringe 钩子清单
 ;
-;  说明（已核对 Syringe.exe 0.7.2 内部字符串与解析代码）：
-;    · Syringe 的 .inj 文件只用于“给 DLL 在 .syhks00 段里声明的钩子命名”，
-;      每行格式为：  0x00XXXXXX = 函数名 , 指令字节数
-;      （对应 Syringe 内的 sscanf 模板 "%p = %[^ ] , %x"，
-;       以及 FindDLLs 日志 "Done (%d hooks added)"）。
-;    · 本 DLL 只做只读内存轮询，不向 gamemd.exe 打任何跳转补丁，
-;      因此钩子清单为空——本文件不含任何有效条目。
+;  格式（Syringe 0.7.x）：
+;      0x00XXXXXX = 函数名 , 指令字节数
+;  地址为 gamemd.exe 绝对虚拟地址；函数名在对应 DLL 的导出表中查找。
 ;
-;  如果 Syringe 日志出现 "ParseHooksSection: Bytes read failed"，
-;  或加载异常，直接把本文件删掉即可：.inj 不是注入的必需品，
-;  用命令行显式注入同样有效：
-;      Syringe.exe -i=BoxReader.dll "gamemd.exe" -win
+;  本条目为"占位 hook"：
+;    - 地址 0x007CD80F 是 gamemd.exe 的入口点（Syringe 日志 pcEntryPoint）。
+;    - 覆盖 5 字节（一个 CALL rel32），跳到 BoxReader_PlaceholderHook。
+;    - 该函数只做惰性启动 worker，然后立即返回，不修改任何寄存器/栈/内存。
+;    - 原入口点指令随后照常执行，对游戏行为零影响。
+;
+;  目的：Syringe 0.7.3 只加载有 hook 声明的 DLL；纯轮询 DLL 会被跳过。
+;        本占位 hook 让 BoxReader.dll 进入加载列表，worker 得以启动。
 ; =====================================================================
+0x007CD80F = BoxReader_PlaceholderHook , 5
