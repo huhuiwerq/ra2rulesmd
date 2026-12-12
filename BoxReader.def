@@ -1,0 +1,5 @@
+LIBRARY BoxReader
+EXPORTS
+    BoxReader_Scan
+    BoxReader_BoxListAddress
+    BoxReader_PlaceholderHook
