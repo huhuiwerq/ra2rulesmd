@@ -1,5 +1,7 @@
 // ============================================================================
-//  BoxReader.dll  —— 红警2 尤里的复仇 1.001 箱子坐标读取插件（Syringe 注入）
+//  BoxReader_v1.0.1.cpp  —— 红警2 尤里的复仇 1.001 箱子坐标读取插件（Syringe 注入）
+//  Version : 1.0.1
+//  产物     : BoxReader_v1.0.1.dll  +  BoxReader_v1.0.1.dll.inj
 //
 //  原理：
 //    gamemd.exe 在 0x0087F940（绝对虚拟地址）维护一张箱子表，
@@ -9,9 +11,13 @@
 //    表项按顺序排列；遇到开头 DWORD 为 0xFFFFFFFF 即表示后面没有箱子。
 //    未进入对局时整张表为 0；失败重开前会保留上一局最后写入的坐标。
 //
-//  本 DLL 只做只读轮询，不改游戏内存、不挂钩子，安全（不会破坏存档/对象）。
+//  本 DLL 只做只读轮询，不改游戏内存、不挂钩子。
 //
-//  构建：见 CMakeLists.txt；GitHub Actions 见 .github/workflows/build.yml
+//  变更：
+//    v1.0.1  DllMain 不再做任何文件/CRT 操作（避开加载器锁风险）；增加目标进程名
+//            检查、BoxReader.disable 熔断开关、SEH 保护读取；导出函数移出匿名命名
+//            空间（避免 dllexport 撞内部链接的隐患）。
+//    v1.0.0  首版，读取 0x0087F940 箱子表并输出坐标。
 // ============================================================================
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -22,6 +28,20 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+
+// 版本号：构建时由 CMakeLists.txt 的 BOXREADER_VERSION 注入，单独编译时用下面的默认值
+#ifndef BOXREADER_VERSION_STR
+#define BOXREADER_VERSION_STR "1.0.1"
+#endif
+
+// 结构化异常保护：仅 MSVC 提供 __try/__except；MinGW 下退化为普通执行
+#if defined(_MSC_VER)
+    #define BOXREADER_TRY     __try
+    #define BOXREADER_EXCEPT  __except (EXCEPTION_EXECUTE_HANDLER)
+#else
+    #define BOXREADER_TRY     if (true)
+    #define BOXREADER_EXCEPT  else
+#endif
 
 namespace {
 
@@ -41,20 +61,12 @@ HANDLE   g_stop    = nullptr;
 HANDLE   g_worker  = nullptr;
 HANDLE   g_logLock = nullptr;
 FILE*    g_log     = nullptr;
-wchar_t  g_dir[MAX_PATH]  = {0};
-wchar_t  g_logPath[MAX_PATH] = {0};
-wchar_t  g_txtPath[MAX_PATH] = {0};
+wchar_t  g_dir[MAX_PATH]      = {0};
+wchar_t  g_logPath[MAX_PATH]  = {0};
+wchar_t  g_txtPath[MAX_PATH]  = {0};
+wchar_t  g_killPath[MAX_PATH] = {0};
 
-// ---------------------------------------------------------------- 快照结构 --
-struct Snapshot {
-    int     count = 0;
-    uint8_t x[kMaxEntries] = {0};
-    uint8_t y[kMaxEntries] = {0};
-    uint8_t raw[kMaxEntries][kEntrySize] = {{0}};
-    bool    inGame = false;   // 是否读到过有效表项
-};
-
-// ---------------------------------------------------------------- 日志输出 --
+// ---------------------------------------------------------------- 路径工具 --
 // 拼接 "目录\\文件名"，超长时安全截断，不依赖 _snwprintf_s
 void JoinPath(wchar_t* out, size_t cap, const wchar_t* dir, const wchar_t* name) {
     if (cap == 0) return;
@@ -66,6 +78,7 @@ void JoinPath(wchar_t* out, size_t cap, const wchar_t* dir, const wchar_t* name)
     out[i] = L'\0';
 }
 
+// ---------------------------------------------------------------- 日志输出 --
 void LogOpen() {
     g_logLock = CreateMutexW(nullptr, FALSE, nullptr);
     JoinPath(g_logPath, MAX_PATH, g_dir, L"BoxReader.log");
@@ -80,6 +93,7 @@ void LogOpen() {
 
 void LogClose() {
     if (g_log) {
+        fflush(g_log);
         fclose(g_log);
         g_log = nullptr;
     }
@@ -109,6 +123,29 @@ void Log(const char* fmt, ...) {
     if (g_logLock) ReleaseMutex(g_logLock);
 }
 
+// ---------------------------------------------------------------- 环境检查 --
+// 只在 gamemd.exe 里干活：被别的主机进程误加载时直接不启动线程
+bool IsTargetProcess() {
+    wchar_t path[MAX_PATH] = {0};
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0) return false;
+
+    const wchar_t* name = path;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') name = p + 1;
+    }
+    return _wcsicmp(name, L"gamemd.exe") == 0;
+}
+
+// 熔断开关：游戏目录下存在 BoxReader.disable 时，DLL 加载但什么都不做
+bool KillSwitchPresent() {
+    if (g_killPath[0] == L'\0') return false;
+    FILE* f = _wfopen(g_killPath, L"rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
 // ---------------------------------------------------------------- 内存校验 --
 // 读取前逐页确认目标区间已提交且可读，避免读到未映射页导致游戏崩溃。
 bool RangeReadable(const void* addr, size_t size) {
@@ -135,8 +172,17 @@ uintptr_t BoxListAddress() {
     return base + (kBoxListVa - kImageBase);
 }
 
+// ---------------------------------------------------------------- 快照结构 --
+struct Snapshot {
+    int     count = 0;
+    uint8_t x[kMaxEntries] = {0};
+    uint8_t y[kMaxEntries] = {0};
+    uint8_t raw[kMaxEntries][kEntrySize] = {{0}};
+    bool    inGame = false;   // 是否读到过有效表项
+};
+
 // ---------------------------------------------------------------- 扫描表项 --
-// 返回读到的有效箱子数；-1 表示当前不可读（未进入对局 / 地址尚未初始化）。
+// 返回读到的有效箱子数；0 表示当前没有箱子（未开局 / 表为空）。
 int ScanTable(Snapshot& s) {
     const uintptr_t listAddr = BoxListAddress();
     BYTE entry[kEntrySize];
@@ -177,7 +223,7 @@ bool SameSnapshot(const Snapshot& a, const Snapshot& b) {
     return true;
 }
 
-// 把当前快照写成便宜被其他工具读取的文本：每行 "序号 X Y"
+// 把当前快照写成便于其他工具读取的文本：每行 "序号 X Y"
 void WriteTextSnapshot(const Snapshot& s) {
     FILE* f = _wfopen(g_txtPath, L"wb");
     if (!f) return;
@@ -207,9 +253,27 @@ void DumpSnapshot(const Snapshot& s) {
 
 // ---------------------------------------------------------------- 轮询线程 --
 DWORD WINAPI Worker(LPVOID) {
-    Log("BoxReader 已注入，目标进程 PID=%u，箱子表地址 0x%08X",
+    // 先把脚步放慢：Syringe 是在入口点注入的，给引擎自己初始化让路
+    Sleep(500);
+
+    if (!IsTargetProcess()) {
+        return 0;   // 不是 gamemd.exe（被别的宿主进程加载），什么都不做
+    }
+
+    LogOpen();
+    Log("==================================================");
+    Log("BoxReader v%s 已注入，目标进程 PID=%u，箱子表地址 0x%08X",
+        BOXREADER_VERSION_STR,
         static_cast<unsigned>(GetCurrentProcessId()),
         static_cast<unsigned>(BoxListAddress()));
+    Log("日志目录：%ls", g_dir);
+
+    if (KillSwitchPresent()) {
+        Log("检测到 BoxReader.disable：进入空转模式，不读取、不写快照。");
+        while (WaitForSingleObject(g_stop, 1000) == WAIT_TIMEOUT) { }
+        LogClose();
+        return 0;
+    }
 
     Snapshot prev;
     Snapshot cur;
@@ -218,7 +282,19 @@ DWORD WINAPI Worker(LPVOID) {
     for (;;) {
         if (WaitForSingleObject(g_stop, kPollMs) != WAIT_TIMEOUT) break;
 
-        const int n = ScanTable(cur);
+        bool crashed = false;
+        int n = 0;
+        BOXREADER_TRY {
+            n = ScanTable(cur);
+        }
+        BOXREADER_EXCEPT {
+            crashed = true;
+        }
+        if (crashed) {
+            Log("读取箱子表触发异常，已捕获，1 秒后重试");
+            Sleep(1000);
+            continue;
+        }
         if (n < 0) continue;
 
         if (!cur.inGame) {
@@ -239,16 +315,26 @@ DWORD WINAPI Worker(LPVOID) {
     }
 
     Log("BoxReader 轮询线程退出。");
+    LogClose();
     return 0;
 }
 
+}  // namespace
+
 // ---------------------------------------------------------------- 对外接口 --
-// 供外部程序（启动器等）直接查询，避免再写一套内存读取：
+// 放在匿名命名空间之外，避免 dllexport 与内部链接混用带来的链接隐患。
+// 供外部程序（启动器等）直接查询，省得再写一套内存读取：
 //   返回值为箱子数量；outXY 按 [x0,y0,x1,y1,...] 写入，最多 maxBoxes 个。
 extern "C" __declspec(dllexport) int __stdcall BoxReader_Scan(int* outXY, int maxBoxes) {
     Snapshot s;
-    if (ScanTable(s) < 0) return 0;
-    int n = s.count;
+    int n = 0;
+    BOXREADER_TRY {
+        ScanTable(s);
+        n = s.count;
+    }
+    BOXREADER_EXCEPT {
+        n = 0;
+    }
     if (maxBoxes >= 0 && n > maxBoxes) n = maxBoxes;
     if (outXY) {
         for (int i = 0; i < n; ++i) {
@@ -263,16 +349,17 @@ extern "C" __declspec(dllexport) unsigned __stdcall BoxReader_BoxListAddress() {
     return static_cast<unsigned>(BoxListAddress());
 }
 
-}  // namespace
-
 // ---------------------------------------------------------------- 入口点 ----
+// DllMain 只做三件事：记下自身模块、建事件、起线程。
+// 不打开文件、不做格式化输出、不读游戏内存 —— 这些都搬到线程里，
+// 避免在加载器锁内碰 CRT/内核，把“注入即崩”的风险压到最低。
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     switch (reason) {
     case DLL_PROCESS_ATTACH: {
         g_self = hModule;
         DisableThreadLibraryCalls(hModule);
 
-        // 日志写在 DLL 所在目录（即游戏根目录）
+        // 只用 kernel32 取一下自身目录，供线程之后拼日志路径
         DWORD n = GetModuleFileNameW(hModule, g_dir, MAX_PATH);
         if (n == 0 || n >= MAX_PATH) {
             g_dir[0] = L'.';
@@ -282,39 +369,33 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
                 if (g_dir[i] == L'\\' || g_dir[i] == L'/') { g_dir[i] = L'\0'; break; }
             }
         }
-
-        LogOpen();
-        Log("==================================================");
-        Log("BoxReader.dll v1.0  DllMain: DLL_PROCESS_ATTACH");
-        Log("");
-        Log("注意：Syringe 是在 gamemd.exe 入口点暂停后调用 LoadLibraryA 加载本 DLL，");
-        Log("      因此 DllMain 运行在游戏主线程上——不要在这里做任何耗时操作。");
+        JoinPath(g_killPath, MAX_PATH, g_dir, L"BoxReader.disable");
 
         g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!g_stop) return FALSE;
+        if (!g_stop) return TRUE;   // 建事件失败也不让游戏加载失败，只是不工作
 
         g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
         if (!g_worker) {
             CloseHandle(g_stop);
             g_stop = nullptr;
-            return FALSE;
+            return TRUE;
         }
         return TRUE;
     }
 
     case DLL_PROCESS_DETACH: {
+        // 退出路径同样在加载器锁内：只做信号与收尾，不写日志正文
         if (g_stop) SetEvent(g_stop);
         if (g_worker) {
             WaitForSingleObject(g_worker, 3000);
             CloseHandle(g_worker);
             g_worker = nullptr;
         }
+        LogClose();
         if (g_stop) {
             CloseHandle(g_stop);
             g_stop = nullptr;
         }
-        Log("BoxReader.dll 已卸载。");
-        LogClose();
         return TRUE;
     }
 
