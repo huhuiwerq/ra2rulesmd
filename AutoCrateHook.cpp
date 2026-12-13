@@ -1,55 +1,39 @@
-// AutoCrateHook.cpp  v0.9.49  —  红警2 自动捡宝箱 · Syringe 注入版
+// AutoCrateHook.cpp  v0.9.54  —  红警2 自动捡宝箱 · Syringe 注入版
 // ============================================================
-//  ★ 版本标记：v0.9.49（按用户要求，注释只保留最近 3 次更新）
-//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.49” 开头，
-//     且日志里会出现「crate[0] 0x… = 0x… -> (x,y)」这种读取行。
+//  ★ 版本标记：v0.9.54（按用户要求，注释只保留最近 3 次更新）
+//     识别是不是这一版：第 1 行以 “// AutoCrateHook.cpp  v0.9.54” 开头，
+//     且日志里会出现「units: items=0x… ← 单位列表」这种读取行。
 //  硬规则：新增全局变量或函数，必须核对「定义行 < 首次使用行」，否则 C2065 / C3861。
 //        局部变量同理：声明必须在同一块的使用之前（v0.9.37 曾因此漏声明 b）。
 //
-//  v0.9.49 坐标位置定案：在 +0x0D / +0x0F 这两个字节，不在项首
-//     用户 CE 实证（01:39）：0x0087F940 的「第 13、15 个字节」就是 X 与 Y，字节值是
-//     0F 与 10，即 X=15、Y=16。移位写法：X = (w >> 8) & 0xFF、Y = (w >> 24) & 0xFF，
-//     其中 w = DWORD @ 项内 +0x0C。项首那 4 字节（`15 13 0A 0D`）与坐标无关。
-//     两版错误一并撤回：① 旧脚本取 +0x0C/+0x0E 的**低**字节（那两位恒为 0，所以永远读不到）；
-//     ② v0.9.48 把项首 4 字节当坐标。现在 [map] xy_shift 可选 8（默认）/ 0（旧取法），
-//     xy_swap 仍可对调 X/Y。
+//  v0.9.54 移除外部接口，回到「DLL 自读」——按用户要求
+//     用户明确：去掉需要 CE 的代码，地址与偏移他自己去 CE 里验证。本版删除：
+//       [shared] 整段（enable / serial / tank_addr / crate_base / tank_cell_x/y / crates /
+//       crate_stride / crate_cell_off / xy_shift）、PollSharedConfig()、ParseCellList()、
+//       ReadCrates 的外部坐标分支、ReadTankPos 的 sharedCell 分支。
+//     留下的自读路径（全部可用 ini 覆盖，代码里不再有外部写入入口）：
+//       箱表    模块基址 + 0x47F940；stride 0x10；坐标在 +0x0C（X=>>8、Y=>>24）；FFFFFFFF 结尾
+//       选中槽  0x122CF280（读不到时回退 0x0087F900）
+//       单位表  0x008B3DC4（Items 指针），Count 在 +4
+//       单位    HP +0x6C / Cell +0x558（高16=X 低16=Y）/ PixelX +0xA0 / PixelY +0x9C / Mission +0xAC
+//     哪一项与实机不符，改 ini 对应键即可（[map] / [tank] / [trigger] / [units]），不必改代码。
 //
-//  v0.9.48 箱表定案：坐标在项首 4 字节，stride 0x10，FFFFFFF 收尾
-//     用户 CE 实证（0x0087F940）：该处 `15 13` 即 X/Y；刚进对局时前 4 字节是 00000000，
-//     每刷新一次才被写进来。量出来的三组正好对上地图上的三个箱子：
-//       0x0087F940 = 0x0D0A1315 -> (0x15,0x13) = (21,19)
-//       0x0087F950 = 0x0000DBB9 -> (0xB9,0xDB) = (185,219)
-//       0x0087F960 = 0x0000DCF7 -> (0xF7,0xDC) = (247,220)
-//       0x0087F970 = FFFFFFFF    -> 终止
-//     所以旧版按 +0x0C/+0x0E 解坐标是错的（历史上 (1,0) 这种假格就来自这里），
-//     本版改为 X = tag 低字节、Y = 次低字节，tag==0 视为空槽跳过；[map] xy_swap 兜底对调。
-//     [map] table_layout 默认回到 script（0），array（指针数组）保留可切。
+//  v0.9.53 按实测偏移整合「选中 / 警戒 / 坐标」读取（TechReader.cpp）
+//     用户给出 YR 1.001 实测的一组偏移，本版全部接入，并修正两处老错：
+//       ① 格坐标：单位 +0x558 打包 u32，高 16 位 = X、低 16 位 = Y —— 直接是格，不用换算。
+//          旧代码读的 +0x9C/+0xA0 其实是 PixelY/PixelX，而且 X/Y 顺序写反了。
+//          ReadTankPos 新顺序：+0x558 打包格 → lepton（+0xA0 X / +0x9C Y）。
+//       ② 警戒：Mission 在 +0xAC（Guard=5、Hunt=11），[trigger] mission_off 默认改 0xAC，
+//          不用再按 G 前后 dump 标定了。
+//       ③ 选中：0x122CF280 是「当前选中单位」指针槽（原 0x0087F900 留作回退）；
+//          ActiveTankAddr 在无 hook、没填 tank.addr 时直接用它，选中坦克就能驱动。
+//       ④ 单位列表：0x008B3DC4 = Items 指针、+4 = Count；[units] dump=1 时每 30 秒
+//          打一次 HP / Cell / Mission / SEL，一眼看出那辆车在哪、是不是被选中。
 //
-//  v0.9.47 把 0x47F940 这条线重新捡回来（并纠正「它是线程栈」的旧判断）
-//     用户 CE 图（0x0087F940 的访问点）：页面标注「保护:读/写 AllocationBase=00400000
-//     基址=0087F000 长度=23000 模块=gamemd.exe」—— 这块是 gamemd.exe 映像里的数据区，
-//     线程栈不会挂在模块映像上，所以 v0.9.44 起「0x0087F940 是栈」的定性作废。
-//     结构证据：0x004A18C0 起三条 mov 写 [ecx]/[ecx+4]/[ecx+8]，紧跟
-//     0x004A18C8 mov eax,[esi] / 0x004A18CA cmp eax,-1 / jne —— 以 FFFFFFFF 终止的填充循环；
-//     0x0056BC1C mov edx,[esi] 被访问 14607 次，是帧循环里的高频读。
-//     所以「stride 0x10、+0x0C=X、+0x0E=Y、以 FFFFFFFF 收尾」的脚本布局要再验一次，
-//     不能因为一次误判就丢掉。本版加 DumpTableProbe()：与 table_layout 无关，
-//     每 20 拍把「模块基址 + 0x47F940」起 256 字节落成 tbl-probe 行（[map] dump_table 可关）。
-//     另记一条判据：**「读得到 4096 组」不等于它是箱表** —— .data 与栈都可读，
-//     真正能区分的是终止标记位置与坐标是否落在地图内。
-////  v0.9.46 先把「这 15 个候选各自是什么」看清，不再假设数量字段就是箱数
-//     CE 实证（用户 00:58 截图）：0x00A83CA8 可读、值 = 0x0F（15），而地图上只有 3 个箱子 ——
-//     说明指针数组里混着非箱子对象，或数量字段本身不是箱数。先前「15 组全当箱子」会拿
-//     12 个假目标去指挥坦克。本版两处改动：
-//       ① 逐项 dump：指针 p、+0x24/+0x26 原始值、解析出的坐标、+0x64，
-//          按 cand[i] 打日志（每 20 次读取一轮；[map] dump_candidates 可关）
-//       ② 「箱数 ≠ crate_count」由「本拍完全不动作」降级为「只警告仍继续」，
-//          硬闸只留「> 256 组不动作」，防 v0.9.44 的堆被搅碎重演
-//     同一截图还给出一条更要紧的结论：该页显示「保护:读/写 AllocationBase=00400000
-//     基址=00A83000 长度=E000 模块=gamemd.exe」—— 运行时 gamemd.exe 映像实际覆盖到
-//     0x00A91000 以上，远大于壳 PE 头里报的 SizeOfImage=0x57000。所以「壳把映像压小、
-//     原版 RVA 全失效」的旧判断作废：0x683C9C / 0x683CA8 这类原版 RVA 是有效的。
-//// ------------------------------------------------------------
+//
+//  v0.9.52 / v0.9.51 的 [shared] 外部接口已在 v0.9.54 整段移除（外部读内存 + ini 桥接下线）。
+//
+// ------------------------------------------------------------
 //  历史更新已按用户要求移除（旧版说明见各版本交付包）。
 //
 //  实机已知（2026-12-08/09 日志 + CE）：
@@ -67,6 +51,7 @@
 #define NOMINMAX          // 必须在 windows.h 之前：否则 min/max 宏会破坏 std::min/std::max
 
 #include <windows.h>
+#include <tlhelp32.h>     // v0.9.50：进程/模块快照 —— 用来核对「注入的到底是不是 CE 附加的那个进程」
 
 #include <process.h>      // v0.3.18：_beginthreadex（由 CRT 自己初始化线程数据）
 
@@ -277,8 +262,13 @@ static void LogAddrState(const char* tag, std::uint32_t addr) {
     const char* st = (mbi.State == MEM_COMMIT) ? "COMMIT"
                     : (mbi.State == MEM_RESERVE) ? "RESERVE"
                     : (mbi.State == MEM_FREE) ? "FREE" : "?";
-    std::snprintf(buf, sizeof(buf), "addr(%s): 0x%08X State=%-7s Protect=0x%lX",
-                  tag, addr, st, (unsigned long)mbi.Protect);
+    // v0.9.50：连同 AllocationBase / Type / RegionSize 一起打 —— CE 页头显示的就是这几个字段，
+    // 逐项对比就能判定「CE 看到的这块」和「本进程的这块」到底是不是同一块。
+    std::snprintf(buf, sizeof(buf),
+                  "addr(%s): 0x%08X State=%-7s Protect=0x%lX allocBase=0x%08X type=0x%lX region=0x%lX",
+                  tag, addr, st, (unsigned long)mbi.Protect,
+                  (unsigned)(std::uintptr_t)mbi.AllocationBase,
+                  (unsigned long)mbi.Type, (unsigned long)mbi.RegionSize);
     RawLog(buf);
 
     if (mbi.State != MEM_COMMIT) return;   // 未提交就别读，读了也是零
@@ -292,6 +282,59 @@ static void LogAddrState(const char* tag, std::uint32_t addr) {
         std::snprintf(buf, sizeof(buf), "addr(%s): 16 字节读取失败（保护或跨页）", tag);
         RawLog(buf);
     }
+}
+
+// v0.9.50：回答「为什么读不到 0x0087F940」—— 先把「我是哪个进程」摆出来。
+// 判据：这里打出的 exe 路径若不是你正在玩的那个 gamemd.exe，就说明注入的对象错了。
+static void DumpProcessIdentity() {
+    char b[400];
+    char path[260] = {0};
+    GetModuleFileNameA(NULL, path, (DWORD)sizeof(path));
+    std::snprintf(b, sizeof(b), "proc: pid=%lu path=%s",
+                  (unsigned long)GetCurrentProcessId(), path);
+    RawLog(b);
+    HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hs != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32 pe;
+        pe.dwSize = sizeof(pe);
+        const DWORD self = GetCurrentProcessId();
+        for (BOOL ok = Process32First(hs, &pe); ok; ok = Process32Next(hs, &pe)) {
+            if (pe.th32ProcessID == self) {
+                std::snprintf(b, sizeof(b), "proc: 父进程 pid=%lu",
+                              (unsigned long)pe.th32ParentProcessID);
+                RawLog(b);
+                break;
+            }
+        }
+        CloseHandle(hs);
+    }
+}
+
+// v0.9.50：模块表只打 base/size（不碰 TCHAR，避免字符集差异）。
+// 若这里没有 base=0x00400000 且 size>=0x100000 的项，就说明完整的原版映像不在本进程。
+static void DumpModules() {
+    char b[300];
+    HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (h == INVALID_HANDLE_VALUE) { RawLog("mod: 创建快照失败"); return; }
+    MODULEENTRY32 me;
+    me.dwSize = sizeof(me);
+    int n = 0;
+    std::uint32_t bigBase = 0, bigSize = 0;
+    for (BOOL ok = Module32First(h, &me); ok; ok = Module32Next(h, &me)) {
+        ++n;
+        const std::uint32_t mb = (std::uint32_t)(std::uintptr_t)me.modBaseAddr;
+        const std::uint32_t ms = (std::uint32_t)me.modBaseSize;
+        if (ms > bigSize) { bigSize = ms; bigBase = mb; }
+        if (n <= 64) {
+            std::snprintf(b, sizeof(b), "mod[%d]: base=0x%08X size=0x%X", n, mb, ms);
+            RawLog(b);
+        }
+    }
+    CloseHandle(h);
+    std::snprintf(b, sizeof(b),
+                  "mod: 共 %d 个；最大 size=0x%X @0x%08X（没有 base=0x00400000 且 size>=0x100000 的项，"
+                  "就说明真正的游戏在别的进程里）", n, (unsigned)bigSize, (unsigned)bigBase);
+    RawLog(b);
 }
 
 // v0.8.1：把自身 PE 导出表写进日志。
@@ -517,8 +560,19 @@ struct Cfg {
 
     // [tank] 坦克
     std::uint32_t tankAddr = 0;
-    int offX = 0x9C;  // 单位坐标 x（lepton）；参考实现验证过的偏移
-    int offY = 0xA0;  // 单位坐标 y（lepton）
+    // v0.9.54：原来这里有一整套 [shared] 外部接口（serial 热重载 / crates 坐标列表），
+    // 按用户要求整段移除 —— 现在是纯自读：地址与偏移全部由下面的字段 + ini 决定。
+    // v0.9.53：按用户提供的 TechReader.cpp（YR 1.001 实测）校正 ——
+    //   +0xA0 = PixelX、+0x9C = PixelY（lepton，1 格 = 256）；原来写的 0x9C/0xA0 正好反了。
+    int offX = 0xA0;   // 单位 lepton 坐标 X
+    int offY = 0x9C;   // 单位 lepton 坐标 Y
+    int cellOff = 0x558;   // 打包格坐标 u32：高 16 位 = X、低 16 位 = Y（0 = 不用这组）
+    int hpOff = 0x6C;      // 血量：<=0 或过大视为死亡/垃圾对象
+    // v0.9.53：单位列表（TechReader 实测 0x008B3DC4 = Items 指针、+4 = Count）
+    std::uint32_t footArray = 0x008B3DC4;
+    int footCountOff = 4;
+    int unitListMax = 80;
+    bool dumpUnits = true;
 
     // [search]
     int radius = 8;
@@ -548,13 +602,13 @@ struct Cfg {
     double intervalSec = 0.4;
 
     // [trigger] 警戒触发（v0.5.0，v0.6.0 加选中校验）
-    int guardOff = 0;                  // 单位「当前任务」字段偏移，必须标定
+    int guardOff = 0xAC;               // v0.9.53：TechReader 实测 +0xAC = Mission（Guard=5 / Hunt=11），不再需要标定
     int guardValA = 5;                 // Mission = Guard
     int guardValB = 11;                // Mission = AreaGuard
     bool requireTank = false;          // 1 = 触发单位必须等于 [tank] addr
     // v0.6.0（P0-3）：Mission_Enter 对所有阵营都触发，敌方 AI 单位按警戒也会被接管。
     // 用「当前选中对象」做准入门槛：只有你自己框选的那辆才算，连 tank.addr 都不用填。
-    std::uint32_t selectAddr = 0x0087F900;  // 很可能是「当前选中对象」的全局槽
+    std::uint32_t selectAddr = 0x122CF280;  // v0.9.53：TechReader 实测「当前选中单位」指针槽（旧值 0x0087F900 留作回退）
     bool requireSelected = true;            // 1 = 触发单位必须等于 select_addr 里的值
     // v0.7.0：0 = 不需要警戒，直接干活（调试用）。
     // 实机日志证实 .inj 未生效时 hook 一次都不调用，CheckGuard 永远不跑，
@@ -714,6 +768,13 @@ static bool LoadCfg(Cfg& c) {
     c.tankAddr = (std::uint32_t)IniNum("tank", "addr", (long)c.tankAddr);
     c.offX = (int)IniNum("tank", "off_x", c.offX);
     c.offY = (int)IniNum("tank", "off_y", c.offY);
+    // v0.9.53：TechReader 实测的格坐标 / 血量 / 单位列表
+    c.cellOff = (int)IniNum("tank", "cell_off", c.cellOff);
+    c.hpOff = (int)IniNum("tank", "hp_off", c.hpOff);
+    c.footArray = (std::uint32_t)IniNum("units", "foot_array", (long)c.footArray);
+    c.footCountOff = (int)IniNum("units", "count_off", c.footCountOff);
+    c.unitListMax = (int)IniNum("units", "max", c.unitListMax);
+    c.dumpUnits = IniFlag("units", "dump", c.dumpUnits);
 
     c.radius = (int)IniNum("search", "radius", c.radius);
     std::string mt = IniStr("search", "metric", "chebyshev");
@@ -878,7 +939,15 @@ static std::uint32_t ActiveTankAddr() {
     // v0.9.8：hook 见过的单位（回调不再自己跑逻辑，只把地址交出来）
     const std::uint32_t h = (std::uint32_t)InterlockedCompareExchange(&g_hookUnit, 0, 0);
     if (h) return h;
-    return g_cfg.tankAddr;
+    if (g_cfg.tankAddr) return g_cfg.tankAddr;
+    // v0.9.53：都没有时用「当前选中单位」—— TechReader 实测的那个槽。
+    // 无 hook 环境下选中坦克即可驱动，不必每局手填 unit 地址。
+    if (g_cfg.selectAddr) {
+        std::uint32_t sel = 0;
+        if (SafeRead32(g_cfg.selectAddr, &sel) && sel > 0x10000) return sel;
+        if (SafeRead32(Reb(g_cfg.selectAddr), &sel) && sel > 0x10000) return sel;
+    }
+    return 0;
 }
 
 // ============================================================
@@ -1098,7 +1167,7 @@ static void XrefCrateFormatString() {
     RawLog("str: 搜索范围 0x00400000 ~ 0x7FFF0000（含 gamemd.exe 映像与箱子数据段）");
     const int sn = FindByteSeq(kFmt, kLen, strHit, 4);
     if (sn == 0) {
-        RawLog("str: 没搜到 \"Crate at %d,%d\"（可能被壳加密或存在别处），退回内存结构扫描");
+        RawLog("str: 没搜到 \"Crate at %%d,%%d\"（可能被壳加密或存在别处），退回内存结构扫描");
         return;
     }
     for (int i = 0; i < sn; ++i) {
@@ -2711,6 +2780,16 @@ static void NoteUnitSeen(std::uint32_t self) {
 static bool ReadTankPos(Pos& out) {
     const std::uint32_t addr = ActiveTankAddr();
     if (!addr) return false;
+    // v0.9.53：先读 +0x558 的打包格坐标（高 16 = X、低 16 = Y）—— 这个直接就是格，
+    // 不用 lepton 换算，也是 TechReader 里真正在用的那一组。
+    if (g_cfg.cellOff > 0) {
+        std::uint32_t packed = 0;
+        if (SafeRead32(addr + (std::uint32_t)g_cfg.cellOff, &packed) && packed) {
+            const Pos pc((int)((packed >> 16) & 0xFFFFu), (int)(packed & 0xFFFFu));
+            if (ValidXy(pc)) { out = pc; return true; }
+        }
+    }
+    // 退回 lepton：+0xA0 = X、+0x9C = Y（1 格 = 256）
     std::uint32_t xr = 0, yr = 0;
     if (!SafeRead32(addr + (std::uint32_t)g_cfg.offX, &xr)) return false;
     if (!SafeRead32(addr + (std::uint32_t)g_cfg.offY, &yr)) return false;
@@ -2758,6 +2837,56 @@ static bool IsInGameNow(char* why, std::size_t whyLen) {
     }
     std::snprintf(why, whyLen, "坦克位置读不到（tank.addr=0）、hook 未见单位、无热键标记");
     return false;
+}
+
+// v0.9.53：单位列表诊断（TechReader 实测 0x008B3DC4 = Items 指针、+4 = Count）。
+// 每 30 秒打一次，列出 HP / Cell / Mission / 是否选中 —— 用来确认「那辆车在哪」。
+static void DumpUnitList() {
+    static DWORD s_last = 0;
+    const DWORD now = GetTickCount();
+    if (s_last && (now - s_last) < 30000) return;
+    s_last = now;
+
+    if (!g_cfg.footArray) return;
+    std::uint32_t items = 0;
+    if (!SafeRead32(g_cfg.footArray, &items)) {
+        Log("units: foot_array=0x%08X 读失败（页不可读）", (unsigned)g_cfg.footArray);
+        return;
+    }
+    std::uint32_t cntRaw = 0;
+    if (!SafeRead32(g_cfg.footArray + (std::uint32_t)g_cfg.footCountOff, &cntRaw)) return;
+    int count = (int)cntRaw;
+    if (!items || items < 0x10000 || count <= 0 || count > 4096) {
+        Log("units: foot_array=0x%08X items=0x%08X count=%d（未就绪或布局不符）",
+            (unsigned)g_cfg.footArray, (unsigned)items, count);
+        return;
+    }
+    if (count > g_cfg.unitListMax) count = g_cfg.unitListMax;
+
+    std::uint32_t sel = 0;
+    if (g_cfg.selectAddr) {
+        if (!SafeRead32(g_cfg.selectAddr, &sel) || !sel) SafeRead32(Reb(g_cfg.selectAddr), &sel);
+    }
+    Log("units: items=0x%08X count=%d 选中槽=0x%08X → 0x%08X",
+        (unsigned)items, count, (unsigned)g_cfg.selectAddr, (unsigned)sel);
+
+    int valid = 0;
+    for (int i = 0; i < count; ++i) {
+        std::uint32_t u = 0;
+        if (!SafeRead32(items + (std::uint32_t)(i * 4), &u)) continue;
+        if (!u || u < 0x10000) continue;
+        std::uint32_t hp = 0, packed = 0, mis = 0;
+        SafeRead32(u + (std::uint32_t)g_cfg.hpOff, &hp);
+        if ((int)hp <= 0 || (int)hp > 200000) continue;
+        SafeRead32(u + (std::uint32_t)g_cfg.cellOff, &packed);
+        SafeRead32(u + (std::uint32_t)g_cfg.guardOff, &mis);
+        ++valid;
+        Log("  unit[%02d] 0x%08X HP=%-5d cell=(%d,%d) mission=%d%s",
+            i, (unsigned)u, (int)hp,
+            (int)((packed >> 16) & 0xFFFFu), (int)(packed & 0xFFFFu), (int)mis,
+            (sel && u == sel) ? "  <<< 当前选中" : "");
+    }
+    Log("units: 有效 %d 个（本次最多列 %d 个）", valid, count);
 }
 
 static void Tick() {
@@ -2933,8 +3062,10 @@ static void Tick() {
 static bool IsSelectedUnit(std::uint32_t self) {
     if (!g_cfg.selectAddr) return false;
     std::uint32_t sel = 0;
-    if (!SafeRead32(Reb(g_cfg.selectAddr), &sel)) return false;
-    return sel != 0 && sel == self;
+    // v0.9.53：0x122CF280 是 Ares 侧的绝对地址，不该跟着模块基址重定位 —— 先试原值。
+    if (SafeRead32(g_cfg.selectAddr, &sel) && sel != 0) return sel == self;
+    if (SafeRead32(Reb(g_cfg.selectAddr), &sel) && sel != 0) return sel == self;
+    return false;
 }
 
 // 偏移未标定时的候选值 dump（v0.6.0：从 +0x20~+0x38 扩到 +0x00~+0x100，每单位只打一次）
@@ -3053,6 +3184,9 @@ static void EnsureInit() {
     Log("exec: moveto_vt_off=0x%X write=%s | 坦克 0x%08X 坐标 +0x%X/+0x%X 跳回 0x%08X 补调 0x%08X",
         (unsigned)g_cfg.execVtOff, g_cfg.write ? "1（真下达）" : "0（只看不动）",
         g_cfg.tankAddr, (unsigned)g_cfg.offX, (unsigned)g_cfg.offY, g_resumeAddr, g_vanillaCall);
+    Log("units: foot_array=0x%08X count+0x%X max=%d dump=%s | 格坐标 +0x%X 血量 +0x%X",
+        (unsigned)g_cfg.footArray, (unsigned)g_cfg.footCountOff, g_cfg.unitListMax,
+        g_cfg.dumpUnits ? "on" : "off", (unsigned)g_cfg.cellOff, (unsigned)g_cfg.hpOff);
     Log("trigger: mission_off=%d 选中校验=%s(0x%08X) 要求tank=%s",
         g_cfg.guardOff, g_cfg.requireSelected ? "on" : "off", g_cfg.selectAddr,
         g_cfg.requireTank ? "on" : "off");
@@ -3064,6 +3198,8 @@ static void EnsureInit() {
     // （读失败），说明社区那套偏移未必适用于这份 Ares 3.0 的 exe ——
     // 下面这组 addr(...) 行就是判据：State=RESERVE/FREE 即该地址无效，必须标定。
     // v0.8.4：原值 与 rebase 后 各打一次 —— 哪一组是 COMMIT，哪一组就是对的地址
+    DumpProcessIdentity();   // v0.9.50：先证明「我是哪个进程」
+    DumpModules();           // v0.9.50：再证明「这个进程里有哪些映像、多大」
     LogAddrState("map_obj", g_cfg.mapObj);
     if (Reb(g_cfg.mapObj) != g_cfg.mapObj) LogAddrState("map_obj@rebase", Reb(g_cfg.mapObj));
     LogAddrState("select", g_cfg.selectAddr);
@@ -3098,6 +3234,7 @@ static bool HotkeyEdge(int vk, bool& prev) {
 
 static void StepIfDue() {
     static int s_prevInGameLog = -1;   // v0.9.43：-1 = 还没打过 ingame: 行
+    if (g_cfg.dumpUnits) DumpUnitList();   // v0.9.53：顺带把单位列表打到日志（30 秒一次）
     // v0.7.0：配置加载挪到这里，不能只挂在 hook 回调里 ——
     // 实机日志证实 .inj 未生效时 hook 从不被调用，EnsureInit 于是不执行，
     // ini 里的 tank.addr / radius / crate_offs 全部等于没写（跑的是代码默认值）。
@@ -3875,7 +4012,7 @@ static bool ThreadPrologue() {
     }
 
     // 3) 加载即留痕（原 v0.3.12 的目的不变，只是改在线程里写）
-    RawLog("load: AutoCrateHook v0.9.49 已进入 gamemd.exe 进程（箱表 0x47F940：坐标在 +0x0D/+0x0F，stride 0x10 + FFFFFFFF 收尾）");
+    RawLog("load: AutoCrateHook v0.9.54 已进入 gamemd.exe 进程（纯自读：箱表/选中/单位/坐标全部内置偏移）");
     {
         char buf[MAX_PATH + 32];
         std::snprintf(buf, sizeof(buf), "load: 配置 = %s", g_iniPath);
